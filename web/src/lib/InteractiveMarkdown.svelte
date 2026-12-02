@@ -181,15 +181,27 @@
           select(index);
         }}
       >
-        <div class="element-meta" aria-hidden={!selected}>
-          <span>{blockLabel(type)}</span>
-          <small>P{(block.page_idx ?? 0) + 1}</small>
+        <div class="element-header">
+          <div class="element-meta" aria-hidden={!selected}>
+            <span>{blockLabel(type)}</span>
+            <small>P{(block.page_idx ?? 0) + 1}</small>
+          </div>
+          {#if type === 'text' || type === 'table' || type === 'image'}
+            <div class="element-actions">
+              {#if type === 'text'}
+                <button type="button" title="复制文本" aria-label="复制文本" onclick={(event) => copyBlockText(event, textFor(block))}><Clipboard size={14} />复制文本</button>
+              {:else if type === 'table'}
+                <button type="button" title="复制表格" aria-label="复制表格" onclick={copyTable}><Clipboard size={14} />复制</button>
+                <button type="button" title="导出 CSV" aria-label="导出 CSV" onclick={(event) => exportTable(event, index)}><Download size={14} />导出 CSV</button>
+              {:else if type === 'image'}
+                <button type="button" disabled={!imageSource} title="复制图片" aria-label="复制图片" onclick={(event) => copyImage(event, imageSource)}><ImageIcon size={14} />复制图片</button>
+                <button type="button" disabled={!imageSource} title="在新标签页打开图片" aria-label="在新标签页打开图片" onclick={(event) => openImage(event, imageSource)}><ExternalLink size={14} />打开</button>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         {#if type === 'text'}
-          <div class="element-actions">
-            <button type="button" title="复制文本" aria-label="复制文本" onclick={(event) => copyBlockText(event, textFor(block))}><Clipboard size={14} />复制文本</button>
-          </div>
           {#if block.text_level === 1}
             <h1>{@html richText(textFor(block), true)}</h1>
           {:else if block.text_level === 2}
@@ -206,18 +218,10 @@
             {/each}
           </ul>
         {:else if type === 'table'}
-          <div class="element-actions">
-            <button type="button" title="复制表格" aria-label="复制表格" onclick={copyTable}><Clipboard size={14} />复制</button>
-            <button type="button" title="导出 CSV" aria-label="导出 CSV" onclick={(event) => exportTable(event, index)}><Download size={14} />导出 CSV</button>
-          </div>
           <div class="table-shell">{@html tableHtml(String(block.table_body ?? block.text ?? ''))}</div>
         {:else if type === 'equation'}
           <div class="equation">{@html equationHtml(textFor(block))}</div>
         {:else if type === 'image'}
-          <div class="element-actions">
-            <button type="button" disabled={!imageSource} title="复制图片" aria-label="复制图片" onclick={(event) => copyImage(event, imageSource)}><ImageIcon size={14} />复制图片</button>
-            <button type="button" disabled={!imageSource} title="在新标签页打开图片" aria-label="在新标签页打开图片" onclick={(event) => openImage(event, imageSource)}><ExternalLink size={14} />打开</button>
-          </div>
           {#if imageSource}
             <img src={imageSource} alt={String(block.alt ?? `文档图片 ${index + 1}`)} />
           {:else}

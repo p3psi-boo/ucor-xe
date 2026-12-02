@@ -21,9 +21,16 @@ struct PageRgb8 {
     std::vector<std::uint8_t> pixels;
 };
 
+enum class PageStatus : std::uint8_t { ok, recovered, degraded };
+
 struct PageResult {
     std::uint32_t page_index;
     std::string markdown;
+    PageStatus status = PageStatus::ok;
+    std::uint32_t output_tokens = 0;
+    std::uint32_t trimmed_tokens = 0;
+    bool retried = false;
+    std::string warning{};
 };
 
 using PageSource = std::function<PageRgb8(std::uint32_t)>;

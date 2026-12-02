@@ -17,6 +17,7 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
 namespace ucor {
@@ -76,22 +77,48 @@ U additional_kv_blocks(U tokens, U allocated) {
     return total > allocated ? total - allocated : 0;
 }
 
-bool trim_truncated_page(BatchSlotState& slot, U page_count) {
-    std::cerr << "OCR output truncated: page=" << slot.page_id + 1 << '/' << page_count
-              << " output_count=" << slot.output_count << " tok_pos=" << slot.tok_pos
-              << " max_output_tokens=" << slot.max_output_tokens << '\n';
+U trim_truncated_page(BatchSlotState& slot, U page_count, std::size_t minimum = 256) {
     auto& tokens = slot.generated_tokens;
+    U trimmed = 0;
     for (std::size_t period = 1; period <= 64 && period < tokens.size(); ++period) {
         auto loop_start = tokens.size() - period;
         while (loop_start && tokens[loop_start - 1] == tokens[loop_start + period - 1]) --loop_start;
-        const auto trimmed = tokens.size() - (loop_start + period);
-        if (trimmed < std::max<std::size_t>(256, 4 * period)) continue;
+        const auto repeated = tokens.size() - (loop_start + period);
+        if (repeated < std::max(minimum, 4 * period)) continue;
+        trimmed = repeated;
         tokens.resize(loop_start + period);
-        std::cerr << "OCR repeated tail trimmed: page=" << slot.page_id + 1
-                  << " period=" << period << " trimmed_tokens=" << trimmed << '\n';
-        return true;
+        break;
     }
-    return false;
+    if (slot.truncated || trimmed) {
+        std::cerr << "OCR output shortened: page=" << slot.page_id + 1 << '/' << page_count
+                  << " output_count=" << slot.output_count << " tok_pos=" << slot.tok_pos
+                  << " trimmed=" << trimmed << " kept=" << tokens.size() << '\n';
+    }
+    return trimmed;
+}
+
+constexpr bool can_ban_for_repetition(I id) {
+    return id > 2 && id < Tokenizer::kImageId;
+}
+
+static_assert(std::ranges::none_of(std::array<I, 3>{128828, 128829, 128830}, can_ban_for_repetition));
+
+std::vector<I> repetition_bans(std::span<const I> tokens) {
+    const auto recent = tokens.last(std::min<std::size_t>(tokens.size(), 256));
+    std::vector<I> banned;
+    const auto add = [&](I id) {
+        if (can_ban_for_repetition(id) && std::ranges::find(banned, id) == banned.end()) banned.push_back(id);
+    };
+    for (std::size_t i = 0; i + 3 < recent.size(); ++i) {
+        if (std::ranges::equal(recent.subspan(i, 3), recent.last(3))) add(recent[i + 3]);
+    }
+    for (std::size_t period = 1; period <= 3; ++period) {
+        if (recent.size() >= 3 * period &&
+            std::ranges::equal(recent.last(3 * period).first(2 * period), recent.last(2 * period))) {
+            add(recent[recent.size() - period]);
+        }
+    }
+    return banned;
 }
 
 struct IndependentPagePrompt {
@@ -197,6 +224,8 @@ WindowConfig validate(WindowConfig config) {
 
 namespace engine {
 
+std::size_t layout_content_size(std::string_view raw);
+
 void enable_parse_stage_stats() {
     parse_stage_stats = true;
 }
@@ -250,29 +279,23 @@ struct WindowManager::Impl {
             std::array<std::future<PageRgb8>, kMaxBatchPages> rasterized;
             std::vector<std::optional<BatchSlotState>> slots;
             slots.reserve(count);
-            std::vector<std::optional<std::string>> completed(count);
+            std::vector<std::optional<PageResult>> completed(count);
             struct RetryPage {
-                U page_id;
-                std::vector<I> tokens;
+                PageResult original;
+                std::size_t content_size;
             };
             std::vector<RetryPage> retry_pages;
-            const auto decode_page = [&](U page_id, std::vector<I>& tokens) {
+            const auto decode_page = [&](BatchSlotState& slot) {
+                auto& tokens = slot.generated_tokens;
                 std::erase_if(tokens, [](I id) {
                     return id == Tokenizer::kBosId || id == Tokenizer::kEosId ||
                            id == Tokenizer::kPageId || id == Tokenizer::kImageId;
                 });
-                completed[page_id - base].emplace(tokenizer.decode(tokens));
-            };
-            const auto complete_page = [&](BatchSlotState& slot) {
-                if (drafter) {
-                    if (!slot.truncated) drafter->publish_completed_page(slot.page_id, slot.generated_tokens);
-                    drafter->clear_slot(slot.slot_id);
-                }
-                decode_page(slot.page_id, slot.generated_tokens);
+                return PageResult{slot.page_id, tokenizer.decode(tokens), PageStatus::ok, slot.output_count};
             };
             const auto emit_completed = [&] {
                 while (next_emit < base + count && completed[next_emit - base] && !stop.stop_requested()) {
-                    sink(PageResult{next_emit, std::move(*completed[next_emit - base])});
+                    sink(std::move(*completed[next_emit - base]));
                     ++next_emit;
                 }
             };
@@ -341,11 +364,26 @@ struct WindowManager::Impl {
                         slot->finish_if_done();
                         if (!slot->finished) continue;
                         stats.tokens += slot->output_count;
-                        if (slot->truncated && !trim_truncated_page(*slot, page_count)) {
-                            if (drafter) drafter->clear_slot(slot->slot_id);
-                            retry_pages.push_back({slot->page_id, std::move(slot->generated_tokens)});
+                        if (drafter) {
+                            if (!slot->truncated) drafter->publish_completed_page(slot->page_id, slot->generated_tokens);
+                            drafter->clear_slot(slot->slot_id);
+                        }
+                        if (!slot->truncated) {
+                            completed[slot->page_id - base] = decode_page(*slot);
                         } else {
-                            complete_page(*slot);
+                            const auto trimmed = trim_truncated_page(*slot, page_count);
+                            const auto kept = slot->generated_tokens.size();
+                            auto result = decode_page(*slot);
+                            result.status = PageStatus::degraded;
+                            result.trimmed_tokens = trimmed;
+                            result.warning = trimmed ? "page output truncated after removing trailing repetition loop"
+                                                     : "page output truncated at the generation limit";
+                            if (!trimmed || trimmed * 2 >= slot->output_count || kept < 64) {
+                                const auto effective = engine::layout_content_size(result.markdown);
+                                retry_pages.push_back({std::move(result), effective});
+                            } else {
+                                completed[slot->page_id - base] = std::move(result);
+                            }
                         }
                         llm.release_batch_slot(*slot);
                         slot.reset();
@@ -398,9 +436,10 @@ struct WindowManager::Impl {
                 }
                 for (auto& retry : retry_pages) {
                     if (stop.stop_requested()) break;
+                    const U page_id = retry.original.page_index;
                     const auto vision_start = stats.start();
-                    auto page = raster ? raster->concurrent(retry.page_id) : source(retry.page_id);
-                    if (page.page_index != retry.page_id) {
+                    auto page = raster ? raster->concurrent(page_id) : source(page_id);
+                    if (page.page_index != page_id) {
                         throw std::invalid_argument("page source returned the wrong page index");
                     }
                     if (stop.stop_requested()) break;
@@ -409,8 +448,8 @@ struct WindowManager::Impl {
                     const auto kv_slots = llm.free_kv_blocks() * LlmEngine::kBlockSize;
                     const U available_kv_slots = kv_slots > reserved_tokens ? kv_slots - reserved_tokens : 0;
                     const auto retry_budget = std::min(12288U, available_kv_slots);
-                    if (retry_budget <= config.max_new_tokens) {
-                        decode_page(retry.page_id, retry.tokens);
+                    if (!retry_budget || (!retry.original.trimmed_tokens && retry_budget <= config.max_new_tokens)) {
+                        completed[page_id - base] = std::move(retry.original);
                         continue;
                     }
 
@@ -419,28 +458,42 @@ struct WindowManager::Impl {
                     runtime.wait_event(features.ready);
                     stats.add(stats.vision, vision_start);
                     const auto prefill_start = stats.start();
-                    auto& retry_slot = slots[retry.page_id - base];
-                    auto& slot = retry_slot.emplace(llm.allocate_batch_slot(document, retry.page_id, retry_budget));
+                    auto& retry_slot = slots[page_id - base];
+                    auto& slot = retry_slot.emplace(llm.allocate_batch_slot(document, page_id, retry_budget));
                     engine::prefill_independent_page(runtime, llm, slot, features, instruction, stop);
                     stats.add(stats.prefill, prefill_start);
                     slot.finish_if_done();
+                    slot.generated_tokens.reserve(retry_budget);
 
                     const auto decode_start = stats.start();
-                    auto* active = &slot;
+                    bool no_candidate = false;
                     while (!slot.finished && !stop.stop_requested()) {
-                        llm.decode_batch(std::span{&active, 1}, stop);
+                        no_candidate = !llm.decode_solo_with_penalties(slot, repetition_bans(slot.generated_tokens), stop);
                         ++stats.steps;
+                        if (no_candidate) break;
                     }
                     stats.add(stats.decode, decode_start);
                     if (stop.stop_requested()) break;
                     stats.tokens += slot.output_count;
-                    if (slot.truncated) {
-                        trim_truncated_page(slot, page_count);
-                    } else {
+                    const auto trimmed = trim_truncated_page(slot, page_count, 12);
+                    auto result = decode_page(slot);
+                    result.trimmed_tokens = trimmed;
+                    const auto effective = engine::layout_content_size(result.markdown);
+                    if (!no_candidate && slot.finished && !slot.truncated && !trimmed && effective &&
+                        effective >= retry.content_size) {
+                        result.status = PageStatus::recovered;
                         std::cerr << "OCR page retry succeeded: page=" << slot.page_id + 1
                                   << " output_count=" << slot.output_count << '\n';
+                    } else {
+                        if (no_candidate || effective <= retry.content_size) result = std::move(retry.original);
+                        result.status = PageStatus::degraded;
+                        if (no_candidate) result.warning = "page retry had no finite token candidate";
+                        else if (!effective) result.warning = "page retry returned no content";
+                        else if (slot.truncated || trimmed) result.warning = "page truncated after recovery retry";
+                        else result.warning = "page retry returned less content than the original";
                     }
-                    complete_page(slot);
+                    result.retried = true;
+                    completed[page_id - base] = std::move(result);
                     llm.release_batch_slot(slot);
                     retry_slot.reset();
                 }
@@ -529,7 +582,7 @@ struct WindowManager::Impl {
             if (stop.stop_requested()) {
                 throw std::runtime_error("OCR cancelled");
             }
-            sink(PageResult{page++, tokenizer.decode(text)});
+            sink(PageResult{page++, tokenizer.decode(text), PageStatus::ok, static_cast<U>(text.size())});
             text.clear();
         };
         for (U step = 0;; ++step) {

@@ -166,6 +166,9 @@ public:
                             std::stop_token stop = {});
     void prefill_batch_slots(std::span<const PrefillSlotRequest> requests, std::stop_token stop = {});
     void decode_batch(std::span<BatchSlotState*> active, std::stop_token stop = {});
+    std::optional<std::int32_t> decode_solo_with_penalties(BatchSlotState& slot,
+                                                          std::span<const std::int32_t> banned_tokens,
+                                                          std::stop_token stop);
     void verify_tokens(std::span<BatchSlotState*> active, std::span<const Draft> drafts,
                        std::span<VerifyResult> out, std::stop_token stop = {});
     void verify_after_next(std::span<BatchSlotState*> active, std::span<const Draft> suffixes,

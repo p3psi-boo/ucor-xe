@@ -247,11 +247,13 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 
 任务完成后生成的 `.zip` 压缩包包含以下标准产物：
 
-- `full.md`：合并后的完整 Markdown 文档。
-- `*_content_list.json`：按阅读顺序排列的结构化内容块列表。
-- `layout.json`：版面块坐标与类型结构信息。
+- `full.md`：按原始阅读顺序合并的 Markdown，移除版面标签和模型已标注的页眉、页脚、页码。
+- `*_content_list.json`：正文块顺序与 `layout.json` 一致。模型提供有效版面框时，`bbox` 使用归一化整数坐标 `0..1000`；无标签的页面不生成坐标。
+- `layout.json`：每页用 `para_blocks` 保存正文，用 `discarded_blocks` 单独保存页眉、页脚和页码。质量字段包括 `status`、`output_tokens`、`trimmed_tokens`、`retried` 和 `warning`。
 - `*_model.json`：模型原始解析输出结构。
-- `images/`：从文档中裁剪提取的插图资源目录。
+- `images/*.png`：MuPDF 按模型的有效图片框从原页裁切，每框对应一张图。`parse` 默认输出清理后的独立 Markdown；需要插图和版面数据时选择 `.zip`。
+
+V2 批处理遇到高密度截断或严重重复时，会在 KV 容量允许的情况下单独重试该页，并抑制近期过度重复。正常页标记为 `ok`，干净恢复页标记为 `recovered`，仍不完整的页标记为 `degraded` 并附告警。Token 计数对应最终保留的那次解码，`output_tokens` 是裁剪前数量。
 
 ---
 

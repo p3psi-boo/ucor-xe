@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
   import { CircleAlert, LoaderCircle } from '@lucide/svelte';
-  import { prefersReducedMotion } from '$lib/bbox';
+  import { isRenderableBbox, prefersReducedMotion } from '$lib/bbox';
   import PdfPage from '$lib/PdfPage.svelte';
   import { getDocument, type PDFDocumentProxy } from '$lib/pdf';
   import type { ContentListItem } from '$lib/types';
@@ -10,25 +10,48 @@
     data,
     blocks = [],
     selectedIndex = null,
+    showBoxes = true,
     zoom = 1,
+    jumpRequest = null,
+    onSelectBlock,
     onPageChange
   }: {
     data: Uint8Array;
     blocks?: ContentListItem[];
     selectedIndex?: number | null;
+    showBoxes?: boolean;
     zoom?: number;
+    jumpRequest?: { page: number; seq: number } | null;
+    onSelectBlock?: (index: number) => void;
     onPageChange?: (page: number, total: number) => void;
   } = $props();
 
   let root = $state<HTMLDivElement>();
   let pdf = $state<PDFDocumentProxy | null>(null);
   let pageCount = $state(0);
+  let currentPage = 1;
   let metrics = $state<{ width: number; height: number }[]>([]);
   let loadError = $state('');
   let loading = $state(true);
   let containerWidth = $state(640);
+  let lastJumpSeq: number | undefined;
+  let lastSelectedIndex: number | null = null;
+  let pendingScroll: { page: number } | { index: number } | null = null;
 
   const cssWidth = $derived(Math.max(240, containerWidth - 32));
+  const blocksByPage = $derived.by(() => {
+    const map = new Map<number, { block: ContentListItem; index: number }[]>();
+    blocks.forEach((block, index) => {
+      const page = (block.page_idx ?? 0) + 1;
+      const list = map.get(page);
+      if (list) {
+        list.push({ block, index });
+      } else {
+        map.set(page, [{ block, index }]);
+      }
+    });
+    return map;
+  });
 
   function pageSize(index: number): { width: number; height: number; scale: number } {
     const metric = metrics[index];
@@ -70,6 +93,7 @@
         if (cancelled) return;
         pdf = doc;
         pageCount = count;
+        currentPage = 1;
         metrics = nextMetrics;
         untrack(() => onPageChange?.(1, count));
       } catch (caught) {
@@ -85,33 +109,86 @@
   });
 
   $effect(() => {
+    const jump = jumpRequest;
     const index = selectedIndex;
-    if (index === null || !root) return;
-    const page = (blocks[index]?.page_idx ?? 0) + 1;
+    if (jump && jump.seq !== lastJumpSeq) {
+      lastJumpSeq = jump.seq;
+      pendingScroll = { page: jump.page };
+    } else if (index !== lastSelectedIndex) {
+      pendingScroll = index === null ? null : { index };
+    }
+    lastSelectedIndex = index;
+
+    const request = pendingScroll;
+    const host = root;
+    if (!request || !host || loading || !pageCount) return;
+    const block = 'index' in request ? blocks[request.index] : undefined;
+    if ('index' in request && !block) return;
+    const page = 'page' in request ? request.page : (block?.page_idx ?? 0) + 1;
+    const bboxIndex = 'index' in request && showBoxes && isRenderableBbox(block?.bbox)
+      ? request.index
+      : null;
+
+    let cancelled = false;
+    let observer: MutationObserver | undefined;
+    const seq = jump?.seq;
+    const isCurrent = () => !cancelled && pendingScroll === request &&
+      jumpRequest?.seq === seq && selectedIndex === index;
     void tick().then(() => {
-      root
-        ?.querySelector(`[data-page="${page}"]`)
-        ?.scrollIntoView({
-          block: 'center',
-          behavior: prefersReducedMotion() ? 'auto' : 'smooth'
-        });
+      if (!isCurrent()) return;
+      const pageNode = host.querySelector(`[data-page="${page}"]`);
+      if (!pageNode) return;
+      const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+      if (bboxIndex === null) {
+        pageNode.scrollIntoView({ block: 'page' in request ? 'start' : 'center', behavior });
+        pendingScroll = null;
+        return;
+      }
+
+      const scrollToBbox = () => {
+        if (!isCurrent()) return false;
+        const target = pageNode.querySelector(`[data-bbox-index="${bboxIndex}"]`);
+        if (!target) return false;
+        target.scrollIntoView({ block: 'center', behavior });
+        pendingScroll = null;
+        observer?.disconnect();
+        return true;
+      };
+      if (scrollToBbox()) return;
+      observer = new MutationObserver(scrollToBbox);
+      observer.observe(pageNode, { childList: true, subtree: true });
+      pageNode.scrollIntoView({ block: 'center', behavior });
     });
+    return () => {
+      cancelled = true;
+      observer?.disconnect();
+    };
   });
 
   function onScroll(): void {
     if (!root || !pageCount) return;
     const pages = Array.from(root.querySelectorAll<HTMLElement>('[data-page]'));
-    const mid = root.scrollTop + root.clientHeight / 2;
-    let current = 1;
+    if (!pages.length) return;
+    const rootRect = root.getBoundingClientRect();
+    const mid = rootRect.top + root.clientHeight / 2;
+    let bestPage = currentPage;
+    let bestDistance = Number.POSITIVE_INFINITY;
     for (const node of pages) {
-      const top = node.offsetTop;
-      const bottom = top + node.offsetHeight;
-      if (mid >= top && mid <= bottom) {
-        current = Number(node.dataset.page) || 1;
-        break;
+      const rect = node.getBoundingClientRect();
+      const top = rect.top;
+      const bottom = rect.bottom;
+      const distance =
+        mid >= top && mid <= bottom ? 0 : Math.min(Math.abs(mid - top), Math.abs(mid - bottom));
+      const page = Number(node.dataset.page) || 1;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestPage = page;
+      } else if (distance === bestDistance && page === currentPage) {
+        bestPage = currentPage;
       }
     }
-    onPageChange?.(current, pageCount);
+    currentPage = bestPage;
+    onPageChange?.(bestPage, pageCount);
   }
 </script>
 
@@ -129,6 +206,10 @@
         width={size.width}
         height={size.height}
         scale={size.scale}
+        pageBlocks={blocksByPage.get(index + 1) ?? []}
+        {selectedIndex}
+        {showBoxes}
+        {onSelectBlock}
       />
     {/each}
   {/if}

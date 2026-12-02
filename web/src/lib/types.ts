@@ -59,10 +59,25 @@ export interface FileResult {
   images?: Record<string, string>;
 }
 
+export type PageQualityStatus = 'ok' | 'recovered' | 'degraded';
+
+export interface LayoutPageInfo {
+  page_idx: number;
+  page_size?: [number, number];
+  status?: PageQualityStatus;
+  output_tokens?: number;
+  trimmed_tokens?: number;
+  retried?: boolean;
+  warning?: string;
+  para_blocks?: unknown[];
+  discarded_blocks?: unknown[];
+}
+
 export interface ContentListItem {
   type: string;
   page_idx?: number;
   bbox?: number[];
+  category?: string;
   text?: string;
   text_level?: number;
   table_body?: string;

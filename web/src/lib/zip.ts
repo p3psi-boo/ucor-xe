@@ -3,8 +3,17 @@ import type { FileResult } from './types';
 const EOCD_SIGNATURE = 0x06054b50;
 const CD_SIGNATURE = 0x02014b50;
 const LH_SIGNATURE = 0x04034b50;
-const MAX_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_CORE_ENTRY_BYTES = 32 * 1024 * 1024;
+const MAX_IMAGE_ENTRY_BYTES = 16 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+
+interface ZipEntry {
+  filename: string;
+  compressionMethod: number;
+  expectedCrc: number;
+  compressed: Uint8Array;
+  uncompressedSize: number;
+}
 
 const imageMimeTypes: Record<string, string> = {
   png: 'image/png',
@@ -32,9 +41,9 @@ function crc32(bytes: Uint8Array): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function isNeededEntry(path: string): boolean {
+function entryKind(path: string): 'core' | 'image' | undefined {
   const normalized = path.replace(/^\/+/, '');
-  if (!normalized || normalized.endsWith('/')) return false;
+  if (!normalized || normalized.endsWith('/')) return;
   const basename = normalized.split('/').pop() ?? normalized;
   if (
     basename === 'full.md' ||
@@ -42,12 +51,12 @@ function isNeededEntry(path: string): boolean {
     basename.endsWith('_content_list.json') ||
     basename.endsWith('_model.json')
   ) {
-    return true;
+    return 'core';
   }
   const inImagesDir = normalized.startsWith('images/') || normalized.includes('/images/');
-  if (!inImagesDir) return false;
+  if (!inImagesDir) return;
   const ext = basename.split('.').pop()?.toLowerCase() ?? '';
-  return Boolean(imageMimeTypes[ext]);
+  if (imageMimeTypes[ext]) return 'image';
 }
 
 function findEocdOffset(bytes: Uint8Array, view: DataView): number {
@@ -69,7 +78,7 @@ function findEocdOffset(bytes: Uint8Array, view: DataView): number {
 async function decompressDeflateRaw(
   compressed: Uint8Array,
   filename: string,
-  totalBytes: number
+  uncompressedSize: number
 ): Promise<Uint8Array> {
   if (typeof DecompressionStream === 'undefined') {
     throw new Error('当前浏览器不支持原生 DEFLATE 解压');
@@ -86,13 +95,9 @@ async function decompressDeflateRaw(
       const { done, value } = await reader.read();
       if (done) break;
       entryBytes += value.byteLength;
-      if (entryBytes > MAX_ENTRY_BYTES) {
+      if (entryBytes > uncompressedSize) {
         await reader.cancel();
-        throw new Error(`ZIP 条目解压体积超过上限：${filename}`);
-      }
-      if (totalBytes + entryBytes > MAX_TOTAL_BYTES) {
-        await reader.cancel();
-        throw new Error('ZIP 归档总解压体积超过上限');
+        throw new Error(`ZIP 条目长度校验失败：${filename}`);
       }
       chunks.push(value);
     }
@@ -107,6 +112,23 @@ async function decompressDeflateRaw(
     offset += chunk.byteLength;
   }
   return output;
+}
+
+async function extractEntry(entry: ZipEntry): Promise<Uint8Array> {
+  const { filename, compressionMethod, expectedCrc, compressed, uncompressedSize } = entry;
+  if (compressionMethod !== 0 && compressionMethod !== 8) {
+    throw new Error(`不支持的 ZIP 压缩算法 (${compressionMethod})：${filename}`);
+  }
+  const output = compressionMethod === 0
+    ? compressed
+    : await decompressDeflateRaw(compressed, filename, uncompressedSize);
+  if (output.byteLength !== uncompressedSize) {
+    throw new Error(`ZIP 条目长度校验失败：${filename}`);
+  }
+  if (crc32(output) !== expectedCrc) {
+    throw new Error(`ZIP 条目 CRC-32 校验失败：${filename}`);
+  }
+  return compressionMethod === 0 ? output.slice() : output;
 }
 
 function bytesToDataUrl(bytes: Uint8Array, mime: string): string {
@@ -131,8 +153,7 @@ export async function unzipFiles(buffer: ArrayBuffer): Promise<Map<string, Uint8
   }
 
   const decoder = new TextDecoder('utf-8');
-  const entries = new Map<string, Uint8Array>();
-  let totalOutputBytes = 0;
+  const entriesByKind: Record<'core' | 'image', ZipEntry[]> = { core: [], image: [] };
   let offset = cdOffset;
 
   for (let index = 0; index < entryCount; index += 1) {
@@ -166,42 +187,39 @@ export async function unzipFiles(buffer: ArrayBuffer): Promise<Map<string, Uint8
       throw new Error(`无效的 ZIP 条目数据越界：${filename}`);
     }
 
-    if (!isNeededEntry(filename)) continue;
-
-    if (uncompressedSize > MAX_ENTRY_BYTES) {
-      throw new Error(`ZIP 条目声明解压体积超过上限：${filename}`);
+    const kind = entryKind(filename);
+    if (kind) {
+      entriesByKind[kind].push({
+        filename,
+        compressionMethod,
+        expectedCrc,
+        compressed: bytes.subarray(dataStart, dataStart + compressedSize),
+        uncompressedSize
+      });
     }
-    if (totalOutputBytes + uncompressedSize > MAX_TOTAL_BYTES) {
+  }
+
+  const entries = new Map<string, Uint8Array>();
+  let remainingCoreBytes = MAX_TOTAL_BYTES;
+  for (const entry of entriesByKind.core) {
+    if (entry.uncompressedSize > MAX_CORE_ENTRY_BYTES) {
+      throw new Error(`ZIP 条目声明解压体积超过上限：${entry.filename}`);
+    }
+    if (entry.uncompressedSize > remainingCoreBytes) {
       throw new Error('ZIP 归档总解压体积超过上限');
     }
-
-    const compressedSlice = bytes.subarray(dataStart, dataStart + compressedSize);
-    let output: Uint8Array;
-
-    if (compressionMethod === 0) {
-      if (compressedSize > MAX_ENTRY_BYTES) {
-        throw new Error(`ZIP 条目解压体积超过上限：${filename}`);
-      }
-      if (totalOutputBytes + compressedSize > MAX_TOTAL_BYTES) {
-        throw new Error('ZIP 归档总解压体积超过上限');
-      }
-      output = compressedSlice.slice();
-    } else if (compressionMethod === 8) {
-      output = await decompressDeflateRaw(compressedSlice, filename, totalOutputBytes);
-    } else {
-      throw new Error(`不支持的 ZIP 压缩算法 (${compressionMethod})：${filename}`);
-    }
-
-    if (output.byteLength !== uncompressedSize) {
-      throw new Error(`ZIP 条目长度校验失败：${filename}`);
-    }
-    if (crc32(output) !== expectedCrc) {
-      throw new Error(`ZIP 条目 CRC-32 校验失败：${filename}`);
-    }
-
-    totalOutputBytes += output.byteLength;
-    entries.set(filename, output);
+    entries.set(entry.filename, await extractEntry(entry));
+    remainingCoreBytes -= entry.uncompressedSize;
   }
+
+  let remainingImageBytes = MAX_TOTAL_BYTES, skippedImages = 0;
+  for (const entry of entriesByKind.image) {
+    if (entry.uncompressedSize > Math.min(remainingImageBytes, MAX_IMAGE_ENTRY_BYTES)) { skippedImages += 1; continue; }
+    try { entries.set(entry.filename, await extractEntry(entry)); }
+    catch { skippedImages += 1; continue; }
+    remainingImageBytes -= entry.uncompressedSize;
+  }
+  if (skippedImages > 0) console.warn(`ZIP 已跳过 ${skippedImages} 张超限或损坏的图片`);
 
   return entries;
 }

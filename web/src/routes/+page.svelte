@@ -47,7 +47,7 @@
     requestBatchUploadUrls,
     uploadFileToUrl
   } from '$lib/api';
-  import { isEditableTarget } from '$lib/bbox';
+  import { isEditableTarget, isRenderableBbox } from '$lib/bbox';
   import {
     acceptedExtensions,
     expandArtifact,
@@ -64,7 +64,7 @@
     terminalStates,
     withBatchStates
   } from '$lib/format';
-  import { copyTextCompat, documentOutline, downloadBlob, interactiveBlocks, safeDownloadName } from '$lib/interactive-markdown';
+  import { copyTextCompat, documentOutline, downloadBlob, interactiveBlocks, layoutPages, safeDownloadName } from '$lib/interactive-markdown';
   import {
     applyTheme,
     clearToken,
@@ -125,11 +125,14 @@
   let zipDownloading = $state(false);
   let fileInput = $state<HTMLInputElement>();
   let selectedBlockIndex = $state<number | null>(null);
+  let showBoxes = $state(true);
   let outlineOpen = $state(true);
   let sourceZoom = $state(1);
   let imageFit = $state<ImageFit>('contain');
   let pdfPage = $state(1);
   let pdfPages = $state(0);
+  let pdfJumpSeq = 0;
+  let pdfJumpRequest = $state<{ page: number; seq: number } | null>(null);
   let paramsOpen = $state(false);
   let shortcutsOpen = $state(false);
   let tokenModalOpen = $state(false);
@@ -194,7 +197,11 @@
     selectedTaskId && selectedDataId ? artifactErrors[`${selectedTaskId}:${selectedDataId}`] ?? '' : ''
   );
   const resultBlocks = $derived(selectedArtifact ? interactiveBlocks(selectedArtifact) : []);
-  const outlineEntries = $derived(documentOutline(resultBlocks));
+  const selectedLayoutPages = $derived(selectedArtifact ? layoutPages(selectedArtifact) : []);
+  const degradedPages = $derived(selectedLayoutPages.filter((page) => page.status === 'degraded'));
+  const recoveredPages = $derived(selectedLayoutPages.filter((page) => page.status === 'recovered'));
+  const hasAnyBbox = $derived(resultBlocks.some((block) => isRenderableBbox(block.bbox)));
+  const outlineEntries = $derived(documentOutline(resultBlocks, selectedLayoutPages));
   const visibleTasks = $derived(
     [...tasks].sort(
       (left, right) => new Date(right.created_at).getTime() - new Date(left.created_at).getTime()
@@ -658,6 +665,7 @@
     originalPdfData = null;
     pdfPage = 1;
     pdfPages = 0;
+    pdfJumpRequest = null;
     if (!dataId) return;
     const loaded = (await loadFile(taskId, dataId).catch(() => undefined)) ?? null;
     if (requestSeq !== loadOriginalSeq || selectedTaskId !== taskId || selectedDataId !== dataId) {
@@ -725,9 +733,22 @@
     }
   }
 
-  function selectBlock(index: number): void {
+  function selectBlock(index: number | null): void {
+    if (selectedBlockIndex !== index) pdfJumpRequest = null;
     selectedBlockIndex = index;
-    if (resultTab !== 'markdown') resultTab = 'markdown';
+    if (index !== null && resultTab !== 'markdown') resultTab = 'markdown';
+  }
+
+  function jumpToPage(pageNumber: number): void {
+    pdfJumpRequest = { page: pageNumber, seq: ++pdfJumpSeq };
+  }
+
+  function handleOutlineJump(index: number, page: number): void {
+    if (index >= 0) {
+      selectBlock(index);
+      return;
+    }
+    jumpToPage(page + 1);
   }
 
   function moveBlock(delta: number): void {
@@ -736,8 +757,7 @@
     const current = selectedBlockIndex ?? (delta > 0 ? -1 : count);
     const next = current + delta;
     if (next < 0 || next >= count) return;
-    selectedBlockIndex = next;
-    if (resultTab !== 'markdown') resultTab = 'markdown';
+    selectBlock(next);
   }
 
   function moveFile(delta: number): void {
@@ -849,7 +869,7 @@
         return;
       }
       if (selectedBlockIndex !== null) {
-        selectedBlockIndex = null;
+        selectBlock(null);
         return;
       }
     }
@@ -954,7 +974,7 @@
     <div class="recent-label">最近完成</div>
     <div class="recent-list">
       {#each completedTasks.slice(0, 5) as task (task.task_id)}
-        <button onclick={() => openTask(task.task_id)} title={task.original_names.join('、')}>
+        <button class="recent-item" onclick={() => openTask(task.task_id)} title={task.original_names.join('、')}>
           <FileCheck2 size={14} />
           <span>{task.original_names[0] ?? task.file_names[0]}</span>
         </button>
@@ -992,9 +1012,13 @@
             <span><b>完成</b><em>{health.completed_tasks}</em></span>
             <span><b>失败</b><em>{health.failed_tasks}</em></span>
           </small>
-          <small class="service-limits">
-            {health.auth_required ? 'Bearer 鉴权' : '免鉴权'} · {health.max_batch_files} 文件/批 · {formatSize(health.max_file_bytes)} · {health.max_pages} 页 · 保留 {formatDuration(health.task_ttl_sec)}
-          </small>
+          <div class="service-limits">
+            <span>{health.auth_required ? 'Bearer 鉴权' : '免鉴权'}</span>
+            <span>{health.max_batch_files} 文件/批</span>
+            <span>{formatSize(health.max_file_bytes)}</span>
+            <span>{health.max_pages} 页</span>
+            <span>保留 {formatDuration(health.task_ttl_sec)}</span>
+          </div>
         {:else}
           <small>等待 /health 响应</small>
         {/if}
@@ -1197,10 +1221,24 @@
             {/if}
           </div>
           {#if selectedTask?.status === 'expired'}
-            <i class={`status ${selectedArtifact ? 'completed' : 'expired'}`}><b></b>{selectedArtifact ? '已完成' : '已过期'}</i>
+            <i
+              class={`status ${selectedArtifact ? (degradedPages.length ? 'partial' : 'completed') : 'expired'}`}
+              title={degradedPages.length ? degradedPages.map((p) => `第 ${p.page_idx + 1} 页${p.warning ? `：${p.warning}` : ''}`).join('；') : undefined}
+            >
+              <b></b>{selectedArtifact ? (degradedPages.length ? `已完成 · 含 ${degradedPages.length} 页异常` : '已完成') : '已过期'}
+            </i>
           {:else if selectedFileState}
-            <i class={`status ${selectedFileState.state === 'done' ? 'completed' : selectedFileState.state === 'failed' ? 'failed' : selectedFileState.state === 'running' || selectedFileState.state === 'converting' ? 'processing' : 'pending'}`}>
-              <b></b>{fileStateText(selectedFileState.state)}
+            <i
+              class={`status ${selectedFileState.state === 'done' ? (degradedPages.length ? 'partial' : 'completed') : selectedFileState.state === 'failed' ? 'failed' : selectedFileState.state === 'running' || selectedFileState.state === 'converting' ? 'processing' : 'pending'}`}
+              title={selectedFileState.state === 'done' && degradedPages.length
+                ? degradedPages.map((p) => `第 ${p.page_idx + 1} 页${p.warning ? `：${p.warning}` : ''}`).join('；')
+                : selectedFileState.state === 'done' && recoveredPages.length
+                  ? `第 ${recoveredPages.map((p) => p.page_idx + 1).join('、')} 页已通过重试恢复`
+                  : undefined}
+            >
+              <b></b>{selectedFileState.state === 'done' && degradedPages.length
+                ? `已完成 · 含 ${degradedPages.length} 页异常`
+                : fileStateText(selectedFileState.state)}
               {#if fileProgressText(selectedFileState)}
                 ({fileProgressText(selectedFileState)})
               {/if}
@@ -1242,6 +1280,16 @@
                   <button class:active={imageFit === 'actual'} onclick={() => { imageFit = 'actual'; sourceZoom = 1; }}>100%</button>
                 {/if}
                 {#if originalPdfData || originalUrl}
+                  {#if hasAnyBbox}
+                    <button
+                      class:active={showBoxes}
+                      aria-pressed={showBoxes}
+                      onclick={() => (showBoxes = !showBoxes)}
+                      title={showBoxes ? '隐藏标注框' : '显示标注框'}
+                    >
+                      {showBoxes ? '隐藏标注框' : '显示标注框'}
+                    </button>
+                  {/if}
                   <button aria-label="缩小" onclick={() => (sourceZoom = Math.max(0.25, sourceZoom / 1.25))}><ZoomOut size={14} /></button>
                   <button aria-label="放大" onclick={() => (sourceZoom = Math.min(4, sourceZoom * 1.25))}><ZoomIn size={14} /></button>
                   <button aria-label="重置缩放" onclick={() => (sourceZoom = 1)}><Minus size={14} /></button>
@@ -1259,7 +1307,10 @@
                     data={originalPdfData}
                     blocks={resultBlocks}
                     selectedIndex={selectedBlockIndex}
+                    {showBoxes}
                     zoom={sourceZoom}
+                    jumpRequest={pdfJumpRequest}
+                    onSelectBlock={selectBlock}
                     onPageChange={(page, total) => { pdfPage = page; pdfPages = total; }}
                   />
                 {:catch}
@@ -1269,8 +1320,12 @@
                 <ImageViewer
                   url={originalUrl}
                   alt={originalFile?.name ?? '原始文档'}
+                  blocks={resultBlocks}
+                  selectedIndex={selectedBlockIndex}
+                  {showBoxes}
                   fit={imageFit}
                   zoom={sourceZoom}
+                  onSelectBlock={selectBlock}
                 />
               {:else}
                 <div class="source-empty"><FileIcon size={32} /><strong>原文件不可用</strong><span>此任务不是在当前浏览器提交，或浏览器存储已清理。</span></div>
@@ -1339,14 +1394,39 @@
               aria-labelledby={resultTab === 'markdown' ? 'tab-markdown' : 'tab-json'}
             >
               {#if outlineOpen && resultTab === 'markdown' && outlineEntries.length}
-                <DocumentOutline entries={outlineEntries} selectedIndex={selectedBlockIndex} onJump={selectBlock} />
+                <DocumentOutline entries={outlineEntries} selectedIndex={selectedBlockIndex} onJump={handleOutlineJump} />
               {/if}
               <div class="result-scroll">
                 {#if resultLoading}
                   <div class="result-state"><LoaderCircle class="spin" size={26} /><strong>正在读取结果</strong></div>
                 {:else if selectedArtifact && resultTab === 'markdown'}
+                  {#if degradedPages.length > 0}
+                    <div class="page-alert degraded" role="alert">
+                      <CircleAlert size={15} />
+                      <div class="page-alert-body">
+                        <strong>以下页面解析异常，建议点击页号核对原文：</strong>
+                        <div class="page-jump-list">
+                          {#each degradedPages as page (page.page_idx)}
+                            <button
+                              type="button"
+                              class="page-jump-chip"
+                              title={page.warning || undefined}
+                              onclick={() => jumpToPage(page.page_idx + 1)}
+                            >
+                              第 {page.page_idx + 1} 页{page.warning ? ` · ${page.warning}` : ''}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+                    </div>
+                  {/if}
+                  {#if recoveredPages.length > 0}
+                    <div class="page-alert recovered" role="status">
+                      <span>第 {recoveredPages.map((p) => p.page_idx + 1).join('、')} 页已通过重试恢复</span>
+                    </div>
+                  {/if}
                   {#key `${selectedDataId}-${selectedFileIndex}`}
-                    <InteractiveMarkdown artifact={selectedArtifact} filename={selectedArtifactName} bind:selectedIndex={selectedBlockIndex} />
+                    <InteractiveMarkdown artifact={selectedArtifact} filename={selectedArtifactName} bind:selectedIndex={() => selectedBlockIndex, selectBlock} />
                   {/key}
                 {:else if selectedArtifact && resultTab === 'json'}
                   <JsonTree value={expandArtifact(selectedArtifact)} filename={`${selectedArtifactName}.json`} />

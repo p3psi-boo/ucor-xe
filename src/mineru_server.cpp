@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cassert>
 #include <cerrno>
 #include <charconv>
 #include <cctype>
@@ -171,10 +172,14 @@ void serve_static(int root, const httplib::Request& request, httplib::Response& 
         });
 }
 
-std::string trim(std::string_view text) {
+std::string_view trim_view(std::string_view text) {
     const auto first = text.find_first_not_of(" \t\r\n");
-    return first == text.npos ? std::string{} :
-        std::string(text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1));
+    return first == text.npos ? std::string_view{} :
+        text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+std::string trim(std::string_view text) {
+    return std::string(trim_view(text));
 }
 
 std::string lowercase(std::string text) {
@@ -418,14 +423,8 @@ struct RasterDocument {
         return std::unique_ptr<fz_document, decltype(drop)>(doc, drop);
     }
 
-    PageRgb8 render(std::uint32_t index, std::stop_token stop) {
+    auto render_pixmap(fz_context* ctx, std::uint32_t index, std::stop_token stop) const {
         if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-        const std::unique_ptr<fz_context, decltype(&fz_drop_context)> clone([&] {
-            std::lock_guard lock(clone_mutex);
-            return fz_clone_context(context.get());
-        }(), fz_drop_context);
-        if (!clone) throw Failure(ErrorCode::input_conversion_failed, "could not clone rasterizer context");
-        auto* ctx = clone.get();
         const auto document = open(ctx, ErrorCode::input_conversion_failed);
         fz_page* page = nullptr;
         fz_pixmap* raw = nullptr;
@@ -463,8 +462,20 @@ struct RasterDocument {
             throw Failure(ErrorCode::input_conversion_failed, fz_caught_message(ctx));
         }
         const auto drop = [ctx](fz_pixmap* pixmap) { fz_drop_pixmap(ctx, pixmap); };
-        const std::unique_ptr<fz_pixmap, decltype(drop)> pixmap(raw, drop);
+        std::unique_ptr<fz_pixmap, decltype(drop)> pixmap(raw, drop);
         if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
+        return pixmap;
+    }
+
+    PageRgb8 render(std::uint32_t index, std::stop_token stop) {
+        const std::unique_ptr<fz_context, decltype(&fz_drop_context)> clone([&] {
+            std::lock_guard lock(clone_mutex);
+            return fz_clone_context(context.get());
+        }(), fz_drop_context);
+        if (!clone) throw Failure(ErrorCode::input_conversion_failed, "could not clone rasterizer context");
+        auto* ctx = clone.get();
+        const auto pixmap = render_pixmap(ctx, index, stop);
+        auto* raw = pixmap.get();
         PageRgb8 rgb{index, static_cast<std::uint32_t>(fz_pixmap_width(ctx, raw)),
                     static_cast<std::uint32_t>(fz_pixmap_height(ctx, raw)), 0, {}};
         rgb.row_bytes = rgb.width * 3;
@@ -608,17 +619,39 @@ void unmark_inline_math(std::string& text) {
     }
 }
 
+Block text_block(std::string value, const ParseOptions& options, std::size_t level = 0) {
+    if (!options.enable_formula && !value.starts_with("```") && !value.starts_with("~~~")) unmark_inline_math(value);
+    Json fields{{"type", "text"}, {"text", value}};
+    if (level > 0) {
+        fields["text_level"] = level;
+        value = std::string(level, '#') + " " + value;
+    }
+    return {std::move(fields), std::move(value)};
+}
+
+Block table_block(std::string html, const ParseOptions& options) {
+    if (!options.enable_table) return text_block(table_text(html), options);
+    return {{{"type", "table"}, {"img_path", ""}, {"table_caption", Json::array()},
+             {"table_footnote", Json::array()}, {"table_body", html}}, std::move(html)};
+}
+
+Block equation_block(std::string formula, const ParseOptions& options) {
+    const std::string_view delimiter = formula.starts_with("$$") ? "$$" : "$";
+    const bool marked = formula.size() >= delimiter.size() * 2 && formula.starts_with(delimiter) &&
+                        formula.ends_with(delimiter);
+    if (!options.enable_formula && options.model_version != "vlm") {
+        if (marked) formula = trim(std::string_view(formula).substr(delimiter.size(), formula.size() - 2 * delimiter.size()));
+        return text_block(std::move(formula), options);
+    }
+    if (!marked) formula = "$$\n" + formula + "\n$$";
+    return {{{"type", "equation"}, {"img_path", ""}, {"text", formula}, {"text_format", "latex"}},
+            std::move(formula)};
+}
+
 std::vector<Block> markdown_blocks(std::string_view markdown, const ParseOptions& options) {
     std::vector<Block> blocks;
     const auto text = [&](std::string value, std::size_t level = 0) {
-        if (value.empty()) return;
-        if (!options.enable_formula && !value.starts_with("```") && !value.starts_with("~~~")) unmark_inline_math(value);
-        Json fields{{"type", "text"}, {"text", value}};
-        if (level > 0) {
-            fields["text_level"] = level;
-            value = std::string(level, '#') + " " + value;
-        }
-        blocks.push_back({std::move(fields), std::move(value)});
+        if (!value.empty()) blocks.push_back(text_block(std::move(value), options, level));
     };
     const auto lower = lowercase(std::string(markdown));
     std::string paragraph;
@@ -653,13 +686,8 @@ std::vector<Block> markdown_blocks(std::string_view markdown, const ParseOptions
             const auto close = markdown.find("$$", lead + 2);
             if (close != markdown.npos) {
                 flush();
-                const auto formula = std::string(markdown.substr(lead, close + 2 - lead));
-                if (options.enable_formula || options.model_version == "vlm") {
-                    blocks.push_back({{{"type", "equation"}, {"img_path", ""},
-                                       {"text", formula}, {"text_format", "latex"}}, formula});
-                } else {
-                    text(trim(std::string_view(formula).substr(2, formula.size() - 4)));
-                }
+                auto block = equation_block(std::string(markdown.substr(lead, close + 2 - lead)), options);
+                if (!block.markdown.empty()) blocks.push_back(std::move(block));
                 pos = close + 2;
                 continue;
             }
@@ -671,13 +699,8 @@ std::vector<Block> markdown_blocks(std::string_view markdown, const ParseOptions
             if (close != lower.npos) {
                 paragraph += markdown.substr(pos, table - pos);
                 flush();
-                const auto html = std::string(markdown.substr(table, close + 8 - table));
-                if (options.enable_table) {
-                    blocks.push_back({{{"type", "table"}, {"img_path", ""}, {"table_caption", Json::array()},
-                                       {"table_footnote", Json::array()}, {"table_body", html}}, html});
-                } else {
-                    text(table_text(html));
-                }
+                auto block = table_block(std::string(markdown.substr(table, close + 8 - table)), options);
+                if (!block.markdown.empty()) blocks.push_back(std::move(block));
                 pos = close + 8;
                 continue;
             }
@@ -697,35 +720,409 @@ std::vector<Block> markdown_blocks(std::string_view markdown, const ParseOptions
     return blocks;
 }
 
-void write_result(const fs::path& path, std::string_view input_name,
-                  const std::vector<ParsedPage>& pages, const ParseOptions& options) {
+using ModelBox = std::array<double, 4>;
+
+constexpr double native_coord_max = 1000.0;
+constexpr double legacy_coord_max = 999.0;
+
+std::vector<ModelBox> model_boxes(std::string_view coords, double coord_max) {
+    coords = trim_view(coords);
+    if (coords.size() < 2 || !coords.starts_with('[') || !coords.ends_with(']')) return {};
+    coords = trim_view(coords.substr(1, coords.size() - 2));
+    std::vector<ModelBox> boxes;
+    const auto add_box = [&](std::string_view values) {
+        ModelBox box;
+        for (std::size_t i = 0; i < box.size(); ++i) {
+            auto comma = values.find(',');
+            std::size_t separator = 1;
+            if (const auto fullwidth = values.find("，"); fullwidth < comma) {
+                comma = fullwidth;
+                separator = std::string_view("，").size();
+            }
+            if ((comma == values.npos) != (i + 1 == box.size())) return false;
+            auto value = trim_view(values.substr(0, comma));
+            if (value.starts_with('+')) {
+                value.remove_prefix(1);
+                if (value.starts_with('-')) return false;
+            }
+            if (value.empty()) return false;
+            const auto end = value.data() + value.size();
+            const auto [ptr, ec] = std::from_chars(value.data(), end, box[i]);
+            if (ec != std::errc{} || ptr != end || !std::isfinite(box[i])) return false;
+            box[i] = std::clamp(box[i], 0.0, coord_max) * (native_coord_max / coord_max);
+            if (comma != values.npos) values.remove_prefix(comma + separator);
+        }
+        if (box[2] > box[0] && box[3] > box[1]) boxes.push_back(box);
+        return true;
+    };
+    if (!coords.starts_with('[')) {
+        add_box(coords);
+        return boxes;
+    }
+    while (coords.starts_with('[')) {
+        const auto end = coords.find(']');
+        if (end == coords.npos || !add_box(coords.substr(1, end - 1))) return {};
+        coords = trim_view(coords.substr(end + 1));
+        if (coords.empty()) return boxes;
+        if (coords.starts_with(',')) coords.remove_prefix(1);
+        else if (coords.starts_with("，")) coords.remove_prefix(std::string_view("，").size());
+        else break;
+        coords = trim_view(coords);
+    }
+    return {};
+}
+
+struct LayoutTag {
+    std::string_view category;
+    std::vector<ModelBox> boxes;
+    std::string_view body;
+    int level = 0;
+};
+
+std::optional<LayoutTag> native_layout(std::string_view text, bool child) {
+    static const std::regex level_marker(R"(^<\s*LEVEL\s*([0-9]+)\s*>)");
+    static const std::regex fork_marker(R"(^<\s*FORK\s*>)");
+    constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+    auto tail = trim_view(text);
+    LayoutTag tag;
+    if (!tail.empty() && letters.find(tail.front()) != letters.npos) {
+        const auto end = tail.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789");
+        tag.category = tail.substr(0, end);
+        tail = end == tail.npos ? std::string_view{} : trim_view(tail.substr(end));
+    }
+    const auto read_level = [&] {
+        std::match_results<std::string_view::const_iterator> match;
+        if (tail.empty() || !std::regex_search(tail.begin(), tail.end(), match, level_marker)) return false;
+        int level = 0;
+        const auto [ptr, ec] = std::from_chars(match[1].first, match[1].second, level);
+        if (ec == std::errc{} && ptr == match[1].second && level >= 1 && level <= 6) tag.level = level;
+        tail = trim_view(tail.substr(match.length()));
+        return true;
+    };
+    const bool has_level = read_level();
+    const bool has_coords = tail.starts_with('[');
+    if (has_coords) {
+        std::size_t depth = 0;
+        auto end = tail.npos;
+        for (std::size_t i = 0; i < tail.size(); ++i) {
+            if (tail[i] == '<') break;
+            if (tail[i] == '[') ++depth;
+            if (tail[i] == ']' && --depth == 0) {
+                end = i;
+                break;
+            }
+        }
+        if (end != tail.npos) {
+            tag.boxes = model_boxes(tail.substr(0, end + 1), native_coord_max);
+            tail = trim_view(tail.substr(end + 1));
+        } else {
+            const auto marker = tail.find('<');
+            tail = marker == tail.npos ? std::string_view{} : tail.substr(marker);
+        }
+    }
+    if (!has_level) read_level();
+    std::match_results<std::string_view::const_iterator> fork;
+    if (!tail.empty() && std::regex_search(tail.begin(), tail.end(), fork, fork_marker)) {
+        tail.remove_prefix(fork.length());
+        if (child && !has_coords && tag.category.empty()) return std::nullopt;
+    } else if (child && !has_coords) {
+        return std::nullopt;
+    }
+    tag.body = tail;
+    return tag;
+}
+
+std::vector<LayoutTag> layout_tags(std::string_view text) {
+    if (text.empty()) return {};
+    constexpr std::string_view ref_open = "<|ref|>", ref_close = "<|/ref|>";
+    constexpr std::string_view det_open = "<|det|>", det_close = "<|/det|>";
+    static const std::regex opening(R"(<\s*(BLOCK|CHILD)\s*>|<\|(?:ref|det)\|>)");
+    using Iterator = std::regex_iterator<std::string_view::const_iterator>;
+    auto marker = Iterator(text.begin(), text.end(), opening);
+    const Iterator end;
+    const auto is_child = [](const Iterator& item) {
+        return (*item)[1].matched && *(*item)[1].first == 'C';
+    };
+    const auto skip_connections = [&](Iterator& item) {
+        while (item != end && is_child(item) &&
+               !native_layout(text.substr(item->position() + item->length()), true)) {
+            ++item;
+        }
+    };
+    skip_connections(marker);
+    const auto start = [&] { return marker == end ? text.size() : static_cast<std::size_t>(marker->position()); };
+    if (marker == end) return {};
+    std::vector<LayoutTag> tags{{{}, {}, text.substr(0, start())}};
+    while (marker != end) {
+        const auto pos = start();
+        const auto open = text.substr(pos, marker->length());
+        const bool native = (*marker)[1].matched;
+        const bool child = is_child(marker);
+        ++marker;
+        skip_connections(marker);
+        auto remaining = text.substr(pos + open.size(), start() - pos - open.size());
+        if (native) {
+            if (auto tag = native_layout(remaining, child)) {
+                if (child && tag->category.empty()) {
+                    tag->category = tags.back().category;
+                    if (!tag->level) tag->level = tags.back().level;
+                }
+                tags.push_back(std::move(*tag));
+            }
+            continue;
+        }
+        LayoutTag tag;
+        const auto close = open == ref_open ? ref_close : det_close;
+        const auto closing = remaining.find(close);
+        if (closing == remaining.npos) continue;
+        const auto payload = trim_view(remaining.substr(0, closing));
+        remaining.remove_prefix(closing + close.size());
+        if (open == ref_open) {
+            tag.category = payload;
+            if (text.substr(start()).starts_with(det_open) && trim_view(remaining).empty()) {
+                auto next = std::next(marker);
+                skip_connections(next);
+                const auto paired_end = next == end ? text.size() : static_cast<std::size_t>(next->position());
+                const auto coords_and_body = text.substr(start() + det_open.size(), paired_end - start() - det_open.size());
+                const auto det_end = coords_and_body.find(det_close);
+                if (det_end != coords_and_body.npos) {
+                    tag.boxes = model_boxes(coords_and_body.substr(0, det_end), legacy_coord_max);
+                    if (!tag.boxes.empty()) {
+                        marker = next;
+                        remaining = coords_and_body.substr(det_end + det_close.size());
+                    }
+                }
+            }
+        } else {
+            const auto coords = payload.find('[');
+            tag.category = trim_view(payload.substr(0, coords));
+            if (coords != payload.npos) tag.boxes = model_boxes(payload.substr(coords), legacy_coord_max);
+        }
+        tag.body = remaining;
+        tags.push_back(std::move(tag));
+    }
+    return tags;
+}
+
+std::string clean_layout_text(std::string_view raw) {
+    static const std::regex controls(
+        R"(<\s*/?\s*(?:(?:BLOCK|FORK|CHILD|MERGE|image)\s*|(?:PAGE|LEVEL)\s*[0-9]*\s*)>|<\|/?(?:ref|det|grounding|EOT)\|>)");
+    auto text = std::regex_replace(std::string(raw), controls, "");
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 2> replacements{{
+        {"\\coloneqq", ":="}, {"\\eqqcolon", "=:"}
+    }};
+    for (const auto& [from, to] : replacements) {
+        for (std::size_t pos = 0; (pos = text.find(from, pos)) != text.npos; pos += to.size()) {
+            text.replace(pos, from.size(), to);
+        }
+    }
+    return text;
+}
+
+std::string layout_category(std::string_view category) {
+    auto kind = lowercase(std::string(category));
+    if (kind.starts_with("cross_")) kind.erase(0, 6);
+    if (kind.starts_with("append_")) kind.erase(0, 7);
+    return kind;
+}
+
+bool image_layout(std::string_view category) {
+    return category == "image" || category == "figure" || category == "chart" ||
+           category == "picture" || category == "img" || category == "seal";
+}
+
+bool discarded_layout(std::string_view category) {
+    return category == "header" || category == "footer" || category == "page_number";
+}
+
+std::array<int, 4> mineru_bbox(const ModelBox& box) {
+    std::array<int, 4> bbox;
+    for (std::size_t i = 0; i < box.size(); ++i) {
+        bbox[i] = std::clamp(static_cast<int>(i < 2 ? std::floor(box[i]) : std::ceil(box[i])), 0, 1000);
+    }
+    assert(bbox[2] > bbox[0] && bbox[3] > bbox[1]);
+    return bbox;
+}
+
+int title_level(std::string& text, int explicit_level) {
+    const auto marks = text.find_first_not_of('#');
+    if (marks != 0) {
+        text = marks == text.npos ? std::string{} : trim(std::string_view(text).substr(marks));
+        return explicit_level ? explicit_level : std::min<std::size_t>(marks, 6);
+    }
+    if (explicit_level) return explicit_level;
+    constexpr std::string_view digits = "0123456789";
+    auto end = text.find_first_not_of(digits);
+    int level = 1;
+    while (level < 3 && end != 0 && end < text.size() && text[end] == '.' &&
+           end + 1 < text.size() && digits.find(text[end + 1]) != digits.npos) {
+        ++level;
+        end = text.find_first_not_of(digits, end + 1);
+    }
+    return level;
+}
+
+void crop_png(fz_context* ctx, fz_pixmap* page, const ModelBox& box, const fs::path& path) {
+    const int width = fz_pixmap_width(ctx, page), height = fz_pixmap_height(ctx, page);
+    const fz_irect bounds{
+        std::clamp(static_cast<int>(std::floor(box[0] * width / native_coord_max)), 0, width),
+        std::clamp(static_cast<int>(std::floor(box[1] * height / native_coord_max)), 0, height),
+        std::clamp(static_cast<int>(std::ceil(box[2] * width / native_coord_max)), 0, width),
+        std::clamp(static_cast<int>(std::ceil(box[3] * height / native_coord_max)), 0, height)
+    };
+    fz_pixmap* crop = nullptr;
+    fz_var(crop);
+    fz_try(ctx) {
+        crop = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bounds, nullptr, 0);
+        const auto* src = fz_pixmap_samples(ctx, page);
+        auto* dst = fz_pixmap_samples(ctx, crop);
+        const auto src_stride = fz_pixmap_stride(ctx, page);
+        const auto dst_stride = fz_pixmap_stride(ctx, crop);
+        for (int y = bounds.y0; y < bounds.y1; ++y) {
+            std::memcpy(dst + (y - bounds.y0) * dst_stride, src + y * src_stride + bounds.x0 * 3,
+                        (bounds.x1 - bounds.x0) * 3);
+        }
+        fz_save_pixmap_as_png(ctx, crop, path.c_str());
+    }
+    fz_always(ctx) {
+        fz_drop_pixmap(ctx, crop);
+    }
+    fz_catch(ctx) {
+        throw Failure(ErrorCode::export_conversion_failed, fz_caught_message(ctx));
+    }
+}
+
+void write_result(const fs::path& path, std::string_view input_name, const std::vector<ParsedPage>& pages,
+                  const ParseOptions& options, const RasterDocument& document, std::stop_token stop) {
+    const bool zipped = path.extension() == ".zip";
     std::string markdown;
     Json content = Json::array();
     Json layout = Json::array();
     Json model = Json::array();
+    auto* ctx = document.context.get();
+    fs::path crop_dir;
+    std::unique_ptr<fs::path, decltype([](fs::path* dir) {
+        std::error_code ec;
+        fs::remove_all(*dir, ec);
+    })> crop_cleanup;
+    std::vector<std::pair<std::string, fs::path>> images;
     for (const auto& parsed : pages) {
         const auto& page = parsed.result;
         Json blocks = Json::array();
-        if (path.extension() != ".zip") {
-            markdown += page.markdown + "\n\n";
-            continue;
-        }
-        for (auto& block : markdown_blocks(page.markdown, options)) {
-            if (!options.enable_formula || !options.enable_table) {
-                markdown += block.markdown + "\n\n";
+        Json discarded = Json::array();
+        const auto tags = layout_tags(page.markdown);
+        const auto append = [&](Block block) {
+            if (!block.markdown.empty()) markdown += block.markdown + "\n\n";
+            if (!zipped) return;
+            auto& fields = block.fields;
+            fields["page_idx"] = page.page_index;
+            if (tags.empty()) {
+                blocks.push_back(fields);
+            } else {
+                const auto& type = fields.at("type").get_ref<const std::string&>();
+                Json para{{"type", fields.contains("text_level") ? "title" : type},
+                          {"content", fields.value(type == "table" ? "table_body" : "text", "")}};
+                for (const auto* key : {"category", "bbox", "text_level", "img_path"}) {
+                    if (const auto item = fields.find(key); item != fields.end()) para[key] = *item;
+                }
+                blocks.push_back(std::move(para));
             }
-            block.fields["page_idx"] = page.page_index;
-            blocks.push_back(block.fields);
-            content.push_back(std::move(block.fields));
+            content.push_back(std::move(fields));
+        };
+        if (tags.empty()) {
+            const auto cleaned = clean_layout_text(page.markdown);
+            const bool preserve_markdown = options.enable_formula && options.enable_table;
+            if (preserve_markdown) markdown += cleaned + "\n\n";
+            if (zipped || !preserve_markdown) {
+                for (auto& block : markdown_blocks(cleaned, options)) {
+                    if (preserve_markdown) block.markdown.clear();
+                    append(std::move(block));
+                }
+            }
+        } else {
+            std::size_t image_index = 0;
+            std::optional<decltype(document.render_pixmap(ctx, page.page_index, stop))> pixmap;
+            for (const auto& tag : tags) {
+                auto body = trim(clean_layout_text(tag.body));
+                const auto category = layout_category(tag.category);
+                Json fields{{"category", tag.category.empty() ? std::string_view("text") : tag.category}};
+                if (image_layout(category)) {
+                    if (zipped && !tag.boxes.empty()) {
+                        if (!crop_cleanup) {
+                            crop_dir = path.parent_path() / ("crop_images-" + random_id());
+                            if (!fs::create_directory(crop_dir)) {
+                                throw Failure(ErrorCode::export_conversion_failed, "could not create crop directory");
+                            }
+                            crop_cleanup.reset(&crop_dir);
+                        }
+                        if (!pixmap) pixmap.emplace(document.render_pixmap(ctx, page.page_index, stop));
+                        for (const auto& box : tag.boxes) {
+                            if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
+                            const auto filename = "p" + std::to_string(page.page_index + 1) +
+                                                  "_" + std::to_string(image_index++) + ".png";
+                            const auto name = std::string(kZipImages) + filename;
+                            auto crop_path = crop_dir / filename;
+                            crop_png(ctx, pixmap->get(), box, crop_path);
+                            images.emplace_back(name, std::move(crop_path));
+                            auto image = fields;
+                            image["type"] = "image";
+                            image["img_path"] = name;
+                            image["image_caption"] = Json::array();
+                            image["bbox"] = mineru_bbox(box);
+                            append({std::move(image), "![](" + name + ")"});
+                        }
+                    }
+                    if (body == "[image]" || body == "[figure]") continue;
+                }
+                if (!tag.boxes.empty()) {
+                    auto box = tag.boxes.front();
+                    for (const auto& part : tag.boxes) {
+                        box = {std::min(box[0], part[0]), std::min(box[1], part[1]),
+                               std::max(box[2], part[2]), std::max(box[3], part[3])};
+                    }
+                    fields["bbox"] = mineru_bbox(box);
+                }
+                if (discarded_layout(category)) {
+                    fields["type"] = category;
+                    fields["content"] = std::move(body);
+                    discarded.push_back(std::move(fields));
+                    continue;
+                }
+                if (body.empty()) continue;
+                Block block;
+                if (category == "title" || category == "doc_title" || category == "paragraph_title" ||
+                    category == "section_title") {
+                    const auto level = title_level(body, tag.level);
+                    if (body.empty()) continue;
+                    block = text_block(std::move(body), options, level);
+                } else if (category == "table") {
+                    block = table_block(std::move(body), options);
+                } else if (category == "formula" || category == "equation" || category == "interline_equation") {
+                    block = equation_block(std::move(body), options);
+                } else {
+                    if (category.empty() || category == "text") {
+                        static const std::regex display_math(R"(\$\$([\s\S]*?)\$\$)");
+                        if (!options.enable_table && lowercase(body).find("<table") != body.npos) body = table_text(body);
+                        if (!options.enable_formula && options.model_version != "vlm")
+                            body = std::regex_replace(body, display_math, "$1");
+                    }
+                    block = text_block(std::move(body), options);
+                }
+                if (block.markdown.empty()) continue;
+                block.fields.update(fields);
+                append(std::move(block));
+            }
         }
-        if (options.enable_formula && options.enable_table) {
-            markdown += page.markdown + "\n\n";
-        }
+        if (!zipped) continue;
+        constexpr std::array status_names{"ok", "recovered", "degraded"};
         layout.push_back({{"page_idx", page.page_index}, {"page_size", parsed.size},
-                          {"para_blocks", std::move(blocks)}, {"discarded_blocks", Json::array()}});
+                          {"status", status_names[static_cast<std::size_t>(page.status)]},
+                          {"output_tokens", page.output_tokens}, {"trimmed_tokens", page.trimmed_tokens},
+                          {"retried", page.retried}, {"warning", page.warning},
+                          {"para_blocks", std::move(blocks)}, {"discarded_blocks", std::move(discarded)}});
         model.push_back({{"page_idx", page.page_index}, {"markdown", page.markdown}});
     }
-    if (path.extension() != ".zip") {
+    if (!zipped) {
         write(path, markdown);
         return;
     }
@@ -742,12 +1139,17 @@ void write_result(const fs::path& path, std::string_view input_name,
     if (!archive || zip_dir_add(archive.get(), kZipImages.data(), ZIP_FL_ENC_UTF_8) < 0) {
         throw Failure(ErrorCode::export_conversion_failed, "could not create result ZIP");
     }
-    for (const auto& [name, bytes] : entries) {
-        auto* source = zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0);
+    const auto add_entry = [&](const std::string& name, zip_source_t* source) {
         if (!source || zip_file_add(archive.get(), name.c_str(), source, ZIP_FL_ENC_UTF_8) < 0) {
             if (source) zip_source_free(source);
             throw Failure(ErrorCode::export_conversion_failed, "could not add ZIP entry");
         }
+    };
+    for (const auto& [name, bytes] : entries) {
+        add_entry(name, zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0));
+    }
+    for (const auto& [name, image] : images) {
+        add_entry(name, zip_source_file(archive.get(), image.c_str(), 0, 0));
     }
     if (zip_close(archive.get()) < 0) {
         throw Failure(ErrorCode::export_conversion_failed, "could not finalize result ZIP");
@@ -989,6 +1391,35 @@ Json batch_result(std::string_view id, const Batch& batch) {
 
 }
 
+namespace engine {
+
+std::size_t layout_content_size(std::string_view raw) {
+    const auto measure = [](std::string_view body, std::string_view category) -> std::size_t {
+        auto text = trim(clean_layout_text(body));
+        static const std::regex table_tags(R"(</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)\b[^>]*>)", std::regex::icase);
+        if (category == "table" || std::regex_search(text, table_tags)) text = table_text(text);
+        static const std::regex placeholders(R"((?:[[:space:][:punct:]]|&nbsp;|&#160;| |　|。|，|、|；|：|！|？|…|—|－|·)*)");
+        if (std::regex_match(text, placeholders)) return 0;
+        if (text == "[non-text]" || text == "[unreadable]" || text == "[image]" || text == "[figure]") return 0;
+        if (text.starts_with('[') && text.find_first_not_of("[]0123456789+-.eE,， \t\r\n") == text.npos)
+            return 0;
+        if (std::ranges::none_of(text, [](unsigned char ch) { return ch >= 128 || std::isalnum(ch); })) return 0;
+        return std::ranges::count_if(text, [](unsigned char ch) { return !std::isspace(ch); });
+    };
+    const auto tags = layout_tags(raw);
+    if (tags.empty()) return measure(raw, {});
+    std::size_t size = 0;
+    for (const auto& tag : tags) {
+        const auto category = layout_category(tag.category);
+        if (discarded_layout(category)) continue;
+        size += measure(tag.body, category);
+        if (image_layout(category)) size += tag.boxes.size();
+    }
+    return size;
+}
+
+}
+
 std::shared_ptr<RasterDocument> open_raster_document(const fs::path& path) {
     const auto* mime = document_type(path);
     auto handle = std::make_shared<RasterDocument>();
@@ -1050,7 +1481,7 @@ void parse_local_document(WindowManager& windows, const fs::path& input, const f
         }
         write(golden / "manifest.json", dump({{"model_revision", kModelRevision}, {"pages", entries}}));
     }
-    write_result(output, input.filename().string(), pages, {});
+    write_result(output, input.filename().string(), pages, {}, *document, stop);
 }
 
 void ServerConfig::validate() const {
@@ -1367,7 +1798,7 @@ struct MinerUServer::Impl {
                     std::lock_guard lock(mutex);
                     task->result.extract_progress->extracted_pages = count;
                 });
-                write_result(task->directory / "full.zip", task->input.name, pages, *task->options);
+                write_result(task->directory / "full.zip", task->input.name, pages, *task->options, *document, stop);
             } catch (const Failure& failure) {
                 code = failure.code;
                 error = failure.what();

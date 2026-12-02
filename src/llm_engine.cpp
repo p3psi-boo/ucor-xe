@@ -335,6 +335,26 @@ bool terminal(const BatchSlotState& slot, const DecodeCursor& state, I id) {
         state.markers + 1 >= 2 * slot.prompt_page_count + state.leading_marker));
 }
 
+std::optional<I> best_finite_unbanned_token(std::span<const std::uint16_t> scores, std::span<const I> banned_tokens) {
+    std::bitset<LlmEngine::kVocabSize> banned;
+    banned.set(Tokenizer::kBosId);
+    for (const I token : banned_tokens) banned.set(token);
+    constexpr int half_infinity = 0x7c00;
+    int best = -half_infinity;
+    std::optional<I> id;
+    for (U token = 0; token < scores.size(); ++token) {
+        if (banned.test(token)) continue;
+        const int magnitude = scores[token] & 0x7fff;
+        if (magnitude >= half_infinity) continue;
+        const int rank = scores[token] & 0x8000 ? -magnitude : magnitude;
+        if (rank > best) {
+            best = rank;
+            id = static_cast<I>(token);
+        }
+    }
+    return id;
+}
+
 void check_stop(std::stop_token stop) {
     if (stop.stop_requested()) {
         throw std::runtime_error("OCR cancelled");
@@ -797,21 +817,23 @@ struct LlmEngine::Impl : LlmWorkspace {
         }
     }
 
-    static std::span<const I> checked_v2_ids(std::span<const I> result) {
-        if (std::ranges::any_of(result, [](I id) { return id < 0 || id >= static_cast<I>(kVocabSize); })) {
+    static std::span<const I> checked_v2_ids(std::span<const I> result, bool allow_empty) {
+        if (std::ranges::any_of(result, [&](I id) {
+                return !(allow_empty && id == -1) && (id < 0 || id >= static_cast<I>(kVocabSize));
+            })) {
             throw std::runtime_error("language head did not return a valid token");
         }
         return result;
     }
 
-    std::span<const I> read_v2_head(U rows) {
+    std::span<const I> read_v2_head(U rows, bool allow_empty = false) {
         const auto result = std::span{v2_host->result}.first(rows);
         constexpr auto result_offset = kEmbedStagingBytes + offsetof(V2Host, result);
         runtime.copy_pool_to_staging(v2.result, pinned, result_offset, result.size_bytes());
         std::memcpy(result.data(), static_cast<const std::byte*>(pinned.host_ptr) + result_offset,
                     result.size_bytes());
         needs_drain = forward_staging_busy = rebuild_staging_busy = false;
-        return checked_v2_ids(result);
+        return checked_v2_ids(result, allow_empty);
     }
 
     void emit_v2_layers(U rows, U block_count) {
@@ -909,7 +931,7 @@ struct LlmEngine::Impl : LlmWorkspace {
     }
 
     std::span<const I> run_v2_forward_rows(std::span<const I> tokens, bool prefill, bool produce_logits,
-                                           std::span<const ImageCopy> images = {}) {
+                                           std::span<const ImageCopy> images = {}, bool allow_empty_head = false) {
         const U rows = tokens.size();
         if (!rows) {
             return {};
@@ -993,14 +1015,15 @@ struct LlmEngine::Impl : LlmWorkspace {
                 needs_drain = forward_staging_busy = rebuild_staging_busy = false;
                 if (end_to_end) {
                     if (!produce_logits) return {};
-                    return checked_v2_ids(std::span{*static_cast<const DecodeIds*>(out_staging_.host_ptr)}.first(rows));
+                    return checked_v2_ids(std::span{*static_cast<const DecodeIds*>(out_staging_.host_ptr)}.first(rows),
+                                          allow_empty_head);
                 }
-                return produce_logits ? read_v2_head(head_rows) : std::span<const I>{};
+                return produce_logits ? read_v2_head(head_rows, allow_empty_head) : std::span<const I>{};
             }
         }
         if (end_to_end) emit_inputs();
         emit();
-        return produce_logits ? read_v2_head(head_rows) : std::span<const I>{};
+        return produce_logits ? read_v2_head(head_rows, allow_empty_head) : std::span<const I>{};
     }
 
     void reserve(WindowState& window, U count, U max_new_tokens) {
@@ -1898,6 +1921,44 @@ void LlmEngine::decode_batch(std::span<BatchSlotState*> active, std::stop_token 
     std::array<Draft, kBatchSlots> suffixes{};
     std::array<VerifyResult, kBatchSlots> out{};
     verify_after_next(active, std::span{suffixes}.first(active.size()), std::span{out}.first(active.size()), stop);
+}
+
+std::optional<I> LlmEngine::decode_solo_with_penalties(BatchSlotState& slot, std::span<const I> banned_tokens,
+                                                      std::stop_token stop) {
+    auto& s = *impl_;
+    s.live_slot(slot);
+    check_stop(stop);
+    I id = slot.next_id;
+    if (id == Tokenizer::kBosId || std::ranges::find(banned_tokens, id) != banned_tokens.end()) {
+        s.needs_drain = true;
+        if (s.backend == NumericBackend::W4A8) {
+            kernels::w4a8_batched_xmx(s.runtime, s.v2.a8, s.v2.a_scale, s.head, s.logits, 1,
+                                      kVocabSize, kHiddenSize);
+        } else {
+            kernels::w4_batched_xmx(s.runtime, s.n, s.head, s.logits, 1, kVocabSize, kHiddenSize);
+        }
+        std::vector<std::uint16_t> scores(kVocabSize);
+        s.download(s.logits, std::span{scores});
+        const auto selected = best_finite_unbanned_token(scores, banned_tokens);
+        if (!selected) return std::nullopt;
+        slot.next_id = id = *selected;
+        slot.finish_if_done();
+        if (slot.finished) return id;
+    }
+    const U blocks = ceil_div(slot.tok_pos + 1, kBlockSize);
+    if (blocks > slot.physical_blocks.size()) {
+        s.require_blocks(1);
+        slot.physical_blocks.reserve(blocks);
+        s.claim_blocks(slot.slot_id, slot.physical_blocks, blocks);
+    }
+    auto state = cursor(slot);
+    s.consume(slot, state, id);
+    s.batch_decode_row(slot, state, 0, slot.tok_pos);
+    const std::span<const I> token{&id, 1};
+    const I next = s.run_v2_forward_rows(token, false, true, {}, true).front();
+    s.commit(slot, state, token, next);
+    if (next == -1) return std::nullopt;
+    return next;
 }
 
 void LlmEngine::verify_tokens(std::span<BatchSlotState*> active, std::span<const Draft> drafts,

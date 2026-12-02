@@ -1,4 +1,4 @@
-import type { ContentListItem, FileResult } from '$lib/types';
+import type { ContentListItem, FileResult, LayoutPageInfo, PageQualityStatus } from '$lib/types';
 
 const categoryTypes: Record<string, string> = {
   Title: 'text',
@@ -81,32 +81,91 @@ export function interactiveBlocks(artifact: FileResult): ContentListItem[] {
   return fromMiddleJson(artifact);
 }
 
+function isPageQualityStatus(value: unknown): value is PageQualityStatus {
+  return value === 'ok' || value === 'recovered' || value === 'degraded';
+}
+
+export function layoutPages(artifact: FileResult): LayoutPageInfo[] {
+  const parsed = parseJson(artifact.middle_json);
+  if (!isBlock(parsed) || !Array.isArray(parsed.pdf_info)) return [];
+
+  return parsed.pdf_info
+    .filter(isBlock)
+    .map((page, index) => {
+      const pageIdx = typeof page.page_idx === 'number' ? page.page_idx : index;
+      const status = isPageQualityStatus(page.status) ? page.status : undefined;
+      const warning = typeof page.warning === 'string' && page.warning.trim() ? page.warning.trim() : undefined;
+      return {
+        ...page,
+        page_idx: pageIdx,
+        status,
+        warning
+      } as LayoutPageInfo;
+    })
+    .sort((left, right) => left.page_idx - right.page_idx);
+}
+
 export interface OutlineEntry {
   index: number;
   page: number;
   label: string;
   level: number;
+  status?: PageQualityStatus;
+  warning?: string;
 }
 
-export function documentOutline(blocks: ContentListItem[]): OutlineEntry[] {
-  const entries: OutlineEntry[] = [];
-  let lastPage = -1;
+export function documentOutline(blocks: ContentListItem[], pages: LayoutPageInfo[] = []): OutlineEntry[] {
+  const pageMap = new Map<number, LayoutPageInfo>();
+  for (const page of pages) {
+    pageMap.set(page.page_idx, page);
+  }
+
+  const blocksByPage = new Map<number, { block: ContentListItem; index: number }[]>();
   blocks.forEach((block, index) => {
     const page = block.page_idx ?? 0;
-    if (page !== lastPage) {
-      entries.push({ index, page, label: `第 ${page + 1} 页`, level: 0 });
-      lastPage = page;
-    }
-    const level = typeof block.text_level === 'number' ? block.text_level : 0;
-    if (level >= 1 && block.text) {
-      entries.push({
-        index,
-        page,
-        label: String(block.text).replace(/\s+/g, ' ').trim().slice(0, 48),
-        level
-      });
+    const list = blocksByPage.get(page);
+    if (list) {
+      list.push({ block, index });
+    } else {
+      blocksByPage.set(page, [{ block, index }]);
     }
   });
+
+  const pageNumbers = new Set<number>(blocksByPage.keys());
+  for (const page of pages) {
+    if (page.status === 'degraded') {
+      pageNumbers.add(page.page_idx);
+    }
+  }
+
+  const entries: OutlineEntry[] = [];
+  const sortedPages = Array.from(pageNumbers).sort((left, right) => left - right);
+
+  for (const page of sortedPages) {
+    const pageBlocks = blocksByPage.get(page) ?? [];
+    const pageInfo = pageMap.get(page);
+    entries.push({
+      index: pageBlocks[0]?.index ?? -1,
+      page,
+      label: `第 ${page + 1} 页`,
+      level: 0,
+      status: pageInfo?.status,
+      warning: pageInfo?.warning
+    });
+
+    for (const { block, index } of pageBlocks) {
+      const level = typeof block.text_level === 'number' ? block.text_level : 0;
+      if (level >= 1 && block.text) {
+        entries.push({
+          index,
+          page,
+          label: String(block.text).replace(/\s+/g, ' ').trim().slice(0, 48),
+          level
+        });
+      }
+    }
+  }
+
   return entries;
 }
 

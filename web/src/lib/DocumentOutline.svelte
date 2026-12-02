@@ -8,7 +8,7 @@
   }: {
     entries: OutlineEntry[];
     selectedIndex?: number | null;
-    onJump: (index: number) => void;
+    onJump: (index: number, page: number) => void;
   } = $props();
 </script>
 
@@ -20,11 +20,17 @@
         type="button"
         class="outline-item"
         class:page={entry.level === 0}
-        class:active={selectedIndex === entry.index}
+        class:degraded={entry.status === 'degraded'}
+        class:recovered={entry.status === 'recovered'}
+        class:active={entry.index >= 0 && selectedIndex === entry.index}
         style={`--level:${entry.level}`}
-        onclick={() => onJump(entry.index)}
+        title={entry.warning || undefined}
+        onclick={() => onJump(entry.index, entry.page)}
       >
-        {entry.label}
+        <span>{entry.label}</span>
+        {#if entry.status === 'degraded'}
+          <em class="outline-badge degraded">异常</em>
+        {/if}
       </button>
     {/each}
   {:else}

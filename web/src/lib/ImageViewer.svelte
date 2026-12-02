@@ -1,16 +1,26 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
+  import { bboxStyle, isRenderableBbox, prefersReducedMotion } from '$lib/bbox';
+  import type { ContentListItem } from '$lib/types';
 
   let {
     url,
     alt,
+    blocks = [],
+    selectedIndex = null,
+    showBoxes = true,
     fit = 'contain',
-    zoom = 1
+    zoom = 1,
+    onSelectBlock
   }: {
     url: string;
     alt: string;
+    blocks?: ContentListItem[];
+    selectedIndex?: number | null;
+    showBoxes?: boolean;
     fit?: 'contain' | 'width' | 'actual';
     zoom?: number;
+    onSelectBlock?: (index: number) => void;
   } = $props();
 
   let root = $state<HTMLDivElement>();
@@ -49,6 +59,16 @@
     naturalWidth = image.naturalWidth;
     naturalHeight = image.naturalHeight;
   }
+
+  $effect(() => {
+    const index = selectedIndex;
+    if (index === null || !root) return;
+    void tick().then(() => {
+      root
+        ?.querySelector(`[data-bbox-index="${index}"]`)
+        ?.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    });
+  });
 </script>
 
 <div class="image-viewer" class:contain={fit === 'contain'} bind:this={root}>
@@ -57,5 +77,23 @@
     style={display.width ? `width:${display.width}px;height:${display.height}px` : ''}
   >
     <img src={url} {alt} onload={onLoad} />
+    {#if showBoxes}
+      <div class="bbox-layer">
+        {#each blocks as block, index}
+          {#if isRenderableBbox(block.bbox)}
+            <button
+              type="button"
+              class="bbox"
+              class:selected={selectedIndex === index}
+              data-bbox-index={index}
+              style={bboxStyle(block.bbox)}
+              aria-label={`图片区块 ${index + 1}`}
+              aria-pressed={selectedIndex === index}
+              onclick={() => onSelectBlock?.(index)}
+            ></button>
+          {/if}
+        {/each}
+      </div>
+    {/if}
   </div>
 </div>
