@@ -1,0 +1,238 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string_view>
+
+namespace ucor {
+
+struct alignas(8) UocrHeader {
+    char magic[8];
+    std::uint32_t version, header_bytes, entry_bytes, tensor_count;
+    std::uint64_t dir_off, json_off, json_bytes, data_off, file_bytes;
+    std::uint64_t pool_bytes[4], reserved[4];
+};
+
+struct alignas(8) UocrTensorEntry {
+    char name[72];
+    std::uint8_t rank, dtype, pool, layout;
+    std::uint32_t shape[4], reserved32;
+    std::uint64_t pool_off, bytes, reserved64[2];
+};
+
+static_assert(std::endian::native == std::endian::little);
+static_assert(sizeof(UocrHeader) == 128 && alignof(UocrHeader) == 8);
+static_assert(sizeof(UocrTensorEntry) == 128 && alignof(UocrTensorEntry) == 8);
+static_assert(offsetof(UocrHeader, pool_bytes) == 64);
+static_assert(offsetof(UocrTensorEntry, pool_off) == 96);
+
+enum class DType : std::uint8_t { IEEE_F16 = 1, I64 = 2, W4G64_DG2 = 3 };
+enum class PoolId : std::uint8_t { P0 = 0, P1 = 1, P2 = 2, P3 = 3, HOST = 4 };
+enum class Layout : std::uint8_t { C_CONTIGUOUS = 0, DG2_N8_K64 = 1 };
+
+inline constexpr std::size_t kDevicePoolCount = 4;
+inline constexpr std::string_view kUocrMagic = "UOCRXE01";
+inline constexpr std::uint32_t kUocrVersion = 1;
+inline constexpr std::uint32_t kUocrTensorCount = 2819;
+inline constexpr std::uint64_t kTensorAlignment = 256;
+inline constexpr std::uint64_t kSectionAlignment = 4096;
+inline constexpr std::uint64_t kW4TileRows = 8;
+inline constexpr std::uint64_t kW4GroupSize = 64;
+inline constexpr std::uint64_t kW4TileBytes = 272;
+inline constexpr std::array<std::uint64_t, kDevicePoolCount> kPoolCapacities{
+    1280ULL << 20, 1600ULL << 20, 896ULL << 20, 1224ULL << 20
+};
+inline constexpr std::array<std::uint64_t, kDevicePoolCount> kFp16HeadPoolBytes{
+    802750464, 584908800, 701890560, 1040793600
+};
+inline constexpr std::array<std::uint64_t, kDevicePoolCount> kW4HeadPoolBytes{
+    802750464, 584908800, 701890560, 797745152
+};
+inline constexpr std::string_view kModelRevision = "cb16b920ec2249c4b280f3aa67942e00b5099122";
+inline constexpr std::string_view kFp16HeadManifestSha256 =
+    "2e4b44271fd9903002cb52fbdddb84cca92054fba0f7a7c8d385b6d0b760f51f";
+inline constexpr std::string_view kW4HeadManifestSha256 =
+    "1f379f1e3b72a0612f349b11592c12599932a302d0bf54d1bf281d275224ec3a";
+
+inline constexpr std::string_view kUocrV2Magic = "UOCRXE02";
+inline constexpr std::uint32_t kUocrV2Version = 2;
+inline constexpr std::uint32_t kUocrV2TensorCount = 2771;
+inline constexpr std::array<std::uint64_t, kDevicePoolCount> kV2PoolCapacities{
+    960ULL << 20, 1052ULL << 20, 1164ULL << 20, 724ULL << 20
+};
+inline constexpr std::array<std::uint64_t, kDevicePoolCount> kV2PoolBytes{
+    802750464ULL, 584908800ULL, 701890560ULL, 193613824ULL
+};
+inline constexpr std::uint64_t kV2HostBytes = 330956800ULL;
+inline constexpr std::string_view kV2ManifestSha256 =
+    "c7611c3cda036b14524ad0d607f9d9076f551b0cfd124f33e1b24a4da9f04b3a";
+
+inline constexpr std::uint32_t kV2KvBlocks = 1024;
+inline constexpr std::uint32_t kV2BlockTokens = 32;
+inline constexpr std::uint32_t kV2KvSlots = 32768;
+inline constexpr std::uint32_t kV2ScaleCols = 16;
+inline constexpr std::uint64_t kV2K8Off = 584908800ULL;
+inline constexpr std::uint64_t kV2K8End = 1088225280ULL;
+inline constexpr std::uint64_t kV2KScaleOff = 1088225280ULL;
+inline constexpr std::uint64_t kV2KScaleEnd = 1100808192ULL;
+inline constexpr std::uint64_t kV2V8Off = 701890560ULL;
+inline constexpr std::uint64_t kV2V8End = 1205207040ULL;
+inline constexpr std::uint64_t kV2VScaleOff = 1205207040ULL;
+inline constexpr std::uint64_t kV2VScaleEnd = 1217789952ULL;
+inline constexpr std::uint64_t kV2IndexKOff = 193613824ULL;
+inline constexpr std::uint64_t kV2IndexKEnd = 294277120ULL;
+inline constexpr std::uint64_t kV2KBarOff = 294277120ULL;
+inline constexpr std::uint64_t kV2KBarEnd = 300568576ULL;
+inline constexpr std::uint64_t kV2P3WorkspaceOff = 300568576ULL;
+inline constexpr std::uint64_t kV2P3Im2ColReserve = 18ULL << 20;
+inline constexpr std::uint64_t kV2P0VisionOutReserve = 16ULL << 20;
+
+static_assert(kDevicePoolCount == static_cast<std::size_t>(PoolId::HOST));
+static_assert(kV2KvSlots == kV2KvBlocks * kV2BlockTokens);
+static_assert(kV2K8Off == kV2PoolBytes[1] && kV2KScaleOff == kV2K8End &&
+              kV2KScaleEnd <= kV2PoolCapacities[1]);
+static_assert(kV2V8Off == kV2PoolBytes[2] && kV2VScaleOff == kV2V8End &&
+              kV2VScaleEnd <= kV2PoolCapacities[2]);
+static_assert(kV2IndexKOff == kV2PoolBytes[3] && kV2KBarOff == kV2IndexKEnd &&
+              kV2P3WorkspaceOff == kV2KBarEnd &&
+              kV2P3WorkspaceOff + kV2P3Im2ColReserve <= kV2PoolCapacities[3]);
+static_assert(kV2PoolBytes[0] + kV2P0VisionOutReserve <= kV2PoolCapacities[0]);
+
+constexpr std::optional<std::uint64_t> checked_add(std::uint64_t a, std::uint64_t b) noexcept {
+    if (b > std::numeric_limits<std::uint64_t>::max() - a) {
+        return std::nullopt;
+    }
+    return a + b;
+}
+
+constexpr std::optional<std::uint64_t> checked_mul(std::uint64_t a, std::uint64_t b) noexcept {
+    if (a != 0 && b > std::numeric_limits<std::uint64_t>::max() / a) {
+        return std::nullopt;
+    }
+    return a * b;
+}
+
+constexpr std::optional<std::uint64_t> align_up(std::uint64_t value, std::uint64_t alignment) noexcept {
+    if (alignment == 0) {
+        return std::nullopt;
+    }
+    return checked_add(value, (alignment - value % alignment) % alignment);
+}
+
+constexpr std::string_view tensor_name(const UocrTensorEntry& entry) noexcept {
+    const std::string_view name{entry.name, sizeof(entry.name)};
+    return name.substr(0, name.find('\0'));
+}
+
+constexpr bool is_v2_header(const UocrHeader& header) noexcept {
+    return header.version == kUocrV2Version &&
+        std::string_view{header.magic, sizeof(header.magic)} == kUocrV2Magic;
+}
+
+constexpr bool valid_header(const UocrHeader& header, std::uint64_t file_size) noexcept {
+    const bool v2 = is_v2_header(header);
+    if ((!v2 && (header.version != kUocrVersion ||
+                 std::string_view{header.magic, sizeof(header.magic)} != kUocrMagic)) ||
+        header.header_bytes != sizeof(UocrHeader) || header.entry_bytes != sizeof(UocrTensorEntry) ||
+        header.tensor_count != (v2 ? kUocrV2TensorCount : kUocrTensorCount) ||
+        header.dir_off != sizeof(UocrHeader) ||
+        header.json_off != header.dir_off + sizeof(UocrTensorEntry) * header.tensor_count ||
+        header.json_bytes == 0 || header.file_bytes != file_size) {
+        return false;
+    }
+    const auto json_end = checked_add(header.json_off, header.json_bytes);
+    if (!json_end || align_up(*json_end, kSectionAlignment) != header.data_off) {
+        return false;
+    }
+    const auto host_bytes = v2 ? kV2HostBytes : 0;
+    if ((v2 ? !std::ranges::equal(header.pool_bytes, kV2PoolBytes)
+            : !std::ranges::equal(header.pool_bytes, kFp16HeadPoolBytes) &&
+              !std::ranges::equal(header.pool_bytes, kW4HeadPoolBytes)) ||
+        header.reserved[0] != host_bytes || header.reserved[1] != 0 ||
+        header.reserved[2] != 0 || header.reserved[3] != 0) {
+        return false;
+    }
+    auto end = header.data_off;
+    for (const auto bytes : header.pool_bytes) {
+        const auto next = checked_add(end, bytes);
+        if (!next) {
+            return false;
+        }
+        end = *next;
+    }
+    return checked_add(end, host_bytes) == file_size;
+}
+
+constexpr bool valid_tensor_entry(const UocrTensorEntry& entry, const UocrHeader& header) noexcept {
+    const bool v2 = is_v2_header(header);
+    if (!v2 && (header.version != kUocrVersion ||
+                std::string_view{header.magic, sizeof(header.magic)} != kUocrMagic)) {
+        return false;
+    }
+    const auto name = tensor_name(entry);
+    const auto dtype = static_cast<DType>(entry.dtype);
+    const auto layout = static_cast<Layout>(entry.layout);
+    const bool host = entry.pool == static_cast<std::uint8_t>(PoolId::HOST);
+    if (entry.pool >= kDevicePoolCount &&
+        !(v2 && host && name == "model.embed_tokens.weight" &&
+          dtype == DType::IEEE_F16 && layout == Layout::C_CONTIGUOUS)) {
+        return false;
+    }
+    const auto pool_bytes = host ? header.reserved[0] : header.pool_bytes[entry.pool];
+    if (name.empty() || name.size() == sizeof(entry.name) ||
+        entry.rank == 0 || entry.rank > 4 ||
+        entry.reserved32 != 0 || entry.reserved64[0] != 0 || entry.reserved64[1] != 0 ||
+        entry.pool_off % kTensorAlignment != 0 || entry.pool_off > pool_bytes ||
+        entry.bytes > pool_bytes - entry.pool_off) {
+        return false;
+    }
+    for (const unsigned char ch : name) {
+        if (ch <= 0x20 || ch >= 0x7f) {
+            return false;
+        }
+    }
+    for (std::size_t i = name.size() + 1; i < sizeof(entry.name); ++i) {
+        if (entry.name[i] != '\0') {
+            return false;
+        }
+    }
+    for (std::size_t i = 0; i < 4; ++i) {
+        if (entry.shape[i] == 0 || (i >= entry.rank && entry.shape[i] != 1)) {
+            return false;
+        }
+    }
+    if (dtype == DType::W4G64_DG2) {
+        const auto n = (entry.shape[0] + kW4TileRows - 1) / kW4TileRows;
+        const auto k = (entry.shape[1] + kW4GroupSize - 1) / kW4GroupSize;
+        return layout == Layout::DG2_N8_K64 && entry.rank == 2 &&
+            checked_mul(n * k, kW4TileBytes) == entry.bytes;
+    }
+    if (layout != Layout::C_CONTIGUOUS || (dtype != DType::IEEE_F16 && dtype != DType::I64)) {
+        return false;
+    }
+    std::uint64_t bytes = dtype == DType::IEEE_F16 ? 2 : 8;
+    for (const auto dim : entry.shape) {
+        const auto next = checked_mul(bytes, dim);
+        if (!next) {
+            return false;
+        }
+        bytes = *next;
+    }
+    return bytes == entry.bytes;
+}
+
+constexpr std::uint64_t tensor_file_offset(const UocrHeader& header,
+                                           const UocrTensorEntry& entry) noexcept {
+    auto offset = header.data_off;
+    for (std::size_t pool = 0; pool < entry.pool; ++pool) {
+        offset += header.pool_bytes[pool];
+    }
+    return offset + entry.pool_off;
+}
+
+}

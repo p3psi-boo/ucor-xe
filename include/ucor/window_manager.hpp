@@ -1,0 +1,65 @@
+#pragma once
+
+#include "ucor/llm_engine.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <stop_token>
+#include <string>
+#include <vector>
+
+namespace ucor {
+
+class Model;
+class Runtime;
+class Tokenizer;
+
+struct PageRgb8 {
+    std::uint32_t page_index, width, height, row_bytes;
+    std::vector<std::uint8_t> pixels;
+};
+
+struct PageResult {
+    std::uint32_t page_index;
+    std::string markdown;
+};
+
+using PageSource = std::function<PageRgb8(std::uint32_t)>;
+using PageSink = std::function<void(PageResult)>;
+
+struct WindowConfig {
+    std::uint32_t pages_per_window = 2;
+    std::uint32_t lookahead_pages = 1;
+    std::uint32_t max_new_tokens = 4096;
+    std::uint32_t batch_pages = 15;
+    bool strict_serial = false;
+    bool enable_speculative = true;
+    NumericBackend numeric_backend = NumericBackend::W4A16;
+    bool enable_command_buffer = true;
+};
+
+struct DocumentPages {
+    std::uint32_t page_count;
+    PageSource source;
+};
+
+class WindowManager {
+public:
+    WindowManager(Runtime& runtime, const Model& model, const Tokenizer& tokenizer);
+    WindowManager(Runtime& runtime, const Model& model, const Tokenizer& tokenizer,
+                  WindowConfig config);
+    ~WindowManager();
+
+    const Runtime& runtime() const noexcept;
+
+    static DocumentPages open_document(const std::filesystem::path& path, std::stop_token stop = {});
+    void parse(std::uint32_t page_count, PageSource source, PageSink sink, std::stop_token stop);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}

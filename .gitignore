@@ -1,0 +1,8 @@
+/build/
+/cmake-build-*/
+/result
+/result-*
+/.direnv/
+*.uocr
+__pycache__/
+*.pyc
