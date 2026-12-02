@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     Archive,
     ArrowLeft,
@@ -120,6 +120,7 @@
   let resultTab = $state<ResultTab>('markdown');
   let originalFile = $state<File | null>(null);
   let originalUrl = $state('');
+  let originalPdfData = $state<Uint8Array | null>(null);
   let copied = $state(false);
   let zipDownloading = $state(false);
   let fileInput = $state<HTMLInputElement>();
@@ -619,7 +620,6 @@
     resultLoading = true;
     resultError = '';
     result = null;
-    const original = loadOriginal(targetTaskId, selectedDataId);
     const cached = await loadResult(targetTaskId).catch(() => undefined);
     if (requestSeq !== loadTaskSeq || selectedTaskId !== targetTaskId) return;
     result ??= cached ?? null;
@@ -627,7 +627,6 @@
     const currentTask = tasks.find((task) => task.task_id === targetTaskId);
     if (currentTask) await hydrateDoneFiles(currentTask, result ?? undefined);
 
-    await original;
     if (requestSeq === loadTaskSeq && selectedTaskId === targetTaskId) {
       resultLoading = false;
     }
@@ -645,13 +644,10 @@
     resultLoading = false;
   }
 
-  async function selectFile(index: number): Promise<void> {
+  function selectFile(index: number): void {
     selectedFileIndex = index;
     selectedBlockIndex = null;
     sourceZoom = 1;
-    const targetTaskId = selectedTaskId;
-    const targetDataId = taskDataId(selectedTask, index);
-    if (targetTaskId) await loadOriginal(targetTaskId, targetDataId);
   }
 
   async function loadOriginal(taskId: string, dataId: string): Promise<void> {
@@ -659,6 +655,7 @@
     if (originalUrl) URL.revokeObjectURL(originalUrl);
     originalFile = null;
     originalUrl = '';
+    originalPdfData = null;
     pdfPage = 1;
     pdfPages = 0;
     if (!dataId) return;
@@ -667,7 +664,16 @@
       return;
     }
     originalFile = loaded;
-    originalUrl = loaded ? URL.createObjectURL(loaded) : '';
+    if (!loaded) return;
+    if (loaded.type === 'application/pdf' || /\.pdf$/i.test(loaded.name)) {
+      const buffer = await loaded.arrayBuffer().catch(() => null);
+      if (!buffer || requestSeq !== loadOriginalSeq || selectedTaskId !== taskId || selectedDataId !== dataId) {
+        return;
+      }
+      originalPdfData = new Uint8Array(buffer);
+    } else {
+      originalUrl = URL.createObjectURL(loaded);
+    }
   }
 
   async function copyResult(): Promise<void> {
@@ -879,6 +885,12 @@
     saveOptions(options);
   });
 
+  $effect(() => {
+    const taskId = selectedTaskId;
+    const dataId = selectedDataId;
+    untrack(() => { void loadOriginal(taskId, dataId); });
+  });
+
   onMount(() => {
     tasks = loadTasks();
     options = loadOptions();
@@ -906,6 +918,7 @@
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onGlobalKey);
       media.removeEventListener('change', onScheme);
+      ++loadOriginalSeq;
       if (originalUrl) URL.revokeObjectURL(originalUrl);
     };
   });
@@ -1228,7 +1241,7 @@
                   <button class:active={imageFit === 'width'} onclick={() => (imageFit = 'width')}>宽度</button>
                   <button class:active={imageFit === 'actual'} onclick={() => { imageFit = 'actual'; sourceZoom = 1; }}>100%</button>
                 {/if}
-                {#if originalUrl}
+                {#if originalPdfData || originalUrl}
                   <button aria-label="缩小" onclick={() => (sourceZoom = Math.max(0.25, sourceZoom / 1.25))}><ZoomOut size={14} /></button>
                   <button aria-label="放大" onclick={() => (sourceZoom = Math.min(4, sourceZoom * 1.25))}><ZoomIn size={14} /></button>
                   <button aria-label="重置缩放" onclick={() => (sourceZoom = 1)}><Minus size={14} /></button>
@@ -1237,13 +1250,13 @@
               </div>
             </div>
             <div class="source-stage">
-              {#if originalUrl && isPdfOriginal}
+              {#if originalPdfData && isPdfOriginal}
                 {#await import('$lib/PdfViewer.svelte')}
                   <div class="source-empty"><LoaderCircle class="spin" size={26} /><strong>正在加载 PDF 预览</strong></div>
                 {:then module}
                   {@const PdfViewer = module.default}
                   <PdfViewer
-                    url={originalUrl}
+                    data={originalPdfData}
                     blocks={resultBlocks}
                     selectedIndex={selectedBlockIndex}
                     zoom={sourceZoom}

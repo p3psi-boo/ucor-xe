@@ -76,6 +76,24 @@ U additional_kv_blocks(U tokens, U allocated) {
     return total > allocated ? total - allocated : 0;
 }
 
+bool trim_truncated_page(BatchSlotState& slot, U page_count) {
+    std::cerr << "OCR output truncated: page=" << slot.page_id + 1 << '/' << page_count
+              << " output_count=" << slot.output_count << " tok_pos=" << slot.tok_pos
+              << " max_output_tokens=" << slot.max_output_tokens << '\n';
+    auto& tokens = slot.generated_tokens;
+    for (std::size_t period = 1; period <= 64 && period < tokens.size(); ++period) {
+        auto loop_start = tokens.size() - period;
+        while (loop_start && tokens[loop_start - 1] == tokens[loop_start + period - 1]) --loop_start;
+        const auto trimmed = tokens.size() - (loop_start + period);
+        if (trimmed < std::max<std::size_t>(256, 4 * period)) continue;
+        tokens.resize(loop_start + period);
+        std::cerr << "OCR repeated tail trimmed: page=" << slot.page_id + 1
+                  << " period=" << period << " trimmed_tokens=" << trimmed << '\n';
+        return true;
+    }
+    return false;
+}
+
 struct IndependentPagePrompt {
     static constexpr U image_offset = 2;
     std::vector<I> ids;
@@ -233,6 +251,31 @@ struct WindowManager::Impl {
             std::vector<std::optional<BatchSlotState>> slots;
             slots.reserve(count);
             std::vector<std::optional<std::string>> completed(count);
+            struct RetryPage {
+                U page_id;
+                std::vector<I> tokens;
+            };
+            std::vector<RetryPage> retry_pages;
+            const auto decode_page = [&](U page_id, std::vector<I>& tokens) {
+                std::erase_if(tokens, [](I id) {
+                    return id == Tokenizer::kBosId || id == Tokenizer::kEosId ||
+                           id == Tokenizer::kPageId || id == Tokenizer::kImageId;
+                });
+                completed[page_id - base].emplace(tokenizer.decode(tokens));
+            };
+            const auto complete_page = [&](BatchSlotState& slot) {
+                if (drafter) {
+                    if (!slot.truncated) drafter->publish_completed_page(slot.page_id, slot.generated_tokens);
+                    drafter->clear_slot(slot.slot_id);
+                }
+                decode_page(slot.page_id, slot.generated_tokens);
+            };
+            const auto emit_completed = [&] {
+                while (next_emit < base + count && completed[next_emit - base] && !stop.stop_requested()) {
+                    sink(PageResult{next_emit, std::move(*completed[next_emit - base])});
+                    ++next_emit;
+                }
+            };
             const auto release = [&] {
                 for (auto& slot : slots) {
                     if (!slot) continue;
@@ -290,35 +333,27 @@ struct WindowManager::Impl {
                 }
                 stats.add(stats.prefill, prefill_start);
 
-                while (next_emit < base + count && !stop.stop_requested()) {
+                auto active_slots = slots.size();
+                while (active_slots && !stop.stop_requested()) {
                     bool released = false;
                     for (auto& slot : slots) {
                         if (!slot) continue;
                         slot->finish_if_done();
                         if (!slot->finished) continue;
-                        if (slot->truncated) {
-                            throw std::length_error("generation budget exhausted before the last owned page boundary");
-                        }
                         stats.tokens += slot->output_count;
-                        auto& tokens = slot->generated_tokens;
-                        if (drafter) {
-                            drafter->publish_completed_page(slot->page_id, tokens);
-                            drafter->clear_slot(slot->slot_id);
+                        if (slot->truncated && !trim_truncated_page(*slot, page_count)) {
+                            if (drafter) drafter->clear_slot(slot->slot_id);
+                            retry_pages.push_back({slot->page_id, std::move(slot->generated_tokens)});
+                        } else {
+                            complete_page(*slot);
                         }
-                        std::erase_if(tokens, [](I id) {
-                            return id == Tokenizer::kBosId || id == Tokenizer::kEosId ||
-                                   id == Tokenizer::kPageId || id == Tokenizer::kImageId;
-                        });
-                        completed[slot->page_id - base].emplace(tokenizer.decode(tokens));
                         llm.release_batch_slot(*slot);
                         slot.reset();
+                        --active_slots;
                         released = true;
                     }
-                    while (next_emit < base + count && completed[next_emit - base] && !stop.stop_requested()) {
-                        sink(PageResult{next_emit, std::move(*completed[next_emit - base])});
-                        ++next_emit;
-                    }
-                    if (next_emit == base + count || stop.stop_requested()) break;
+                    emit_completed();
+                    if (!active_slots || stop.stop_requested()) break;
 
                     std::array<BatchSlotState*, kMaxBatchPages> residents{};
                     std::size_t resident_count = 0;
@@ -361,6 +396,55 @@ struct WindowManager::Impl {
                     stats.add(stats.decode, decode_start);
                     ++stats.steps;
                 }
+                for (auto& retry : retry_pages) {
+                    if (stop.stop_requested()) break;
+                    const auto vision_start = stats.start();
+                    auto page = raster ? raster->concurrent(retry.page_id) : source(retry.page_id);
+                    if (page.page_index != retry.page_id) {
+                        throw std::invalid_argument("page source returned the wrong page index");
+                    }
+                    if (stop.stop_requested()) break;
+                    const auto image_tokens = vision.token_count(page, document_pages);
+                    const auto reserved_tokens = image_tokens + overhead + 64;
+                    const auto kv_slots = llm.free_kv_blocks() * LlmEngine::kBlockSize;
+                    const U available_kv_slots = kv_slots > reserved_tokens ? kv_slots - reserved_tokens : 0;
+                    const auto retry_budget = std::min(12288U, available_kv_slots);
+                    if (retry_budget <= config.max_new_tokens) {
+                        decode_page(retry.page_id, retry.tokens);
+                        continue;
+                    }
+
+                    const auto output = llm.vision_batch_slot_span(0, std::size_t{image_tokens} * kRowBytes);
+                    const auto features = vision.encode(page, document_pages, output);
+                    runtime.wait_event(features.ready);
+                    stats.add(stats.vision, vision_start);
+                    const auto prefill_start = stats.start();
+                    auto& retry_slot = slots[retry.page_id - base];
+                    auto& slot = retry_slot.emplace(llm.allocate_batch_slot(document, retry.page_id, retry_budget));
+                    engine::prefill_independent_page(runtime, llm, slot, features, instruction, stop);
+                    stats.add(stats.prefill, prefill_start);
+                    slot.finish_if_done();
+
+                    const auto decode_start = stats.start();
+                    auto* active = &slot;
+                    while (!slot.finished && !stop.stop_requested()) {
+                        llm.decode_batch(std::span{&active, 1}, stop);
+                        ++stats.steps;
+                    }
+                    stats.add(stats.decode, decode_start);
+                    if (stop.stop_requested()) break;
+                    stats.tokens += slot.output_count;
+                    if (slot.truncated) {
+                        trim_truncated_page(slot, page_count);
+                    } else {
+                        std::cerr << "OCR page retry succeeded: page=" << slot.page_id + 1
+                                  << " output_count=" << slot.output_count << '\n';
+                    }
+                    complete_page(slot);
+                    llm.release_batch_slot(slot);
+                    retry_slot.reset();
+                }
+                emit_completed();
                 if (stop.stop_requested()) runtime.finish();
             } catch (...) {
                 release();

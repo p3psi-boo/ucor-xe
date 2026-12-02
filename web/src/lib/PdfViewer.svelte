@@ -7,13 +7,13 @@
   import type { ContentListItem } from '$lib/types';
 
   let {
-    url,
+    data,
     blocks = [],
     selectedIndex = null,
     zoom = 1,
     onPageChange
   }: {
-    url: string;
+    data: Uint8Array;
     blocks?: ContentListItem[];
     selectedIndex?: number | null;
     zoom?: number;
@@ -47,9 +47,9 @@
   });
 
   $effect(() => {
-    const source = url;
+    const source = data;
     let cancelled = false;
-    let doc: PDFDocumentProxy | null = null;
+    let task: ReturnType<typeof getDocument> | undefined;
     loading = true;
     loadError = '';
     pdf = null;
@@ -57,11 +57,9 @@
     metrics = [];
     void (async () => {
       try {
-        doc = await getDocument({ url: source }).promise;
-        if (cancelled) {
-          await doc.destroy();
-          return;
-        }
+        task = getDocument({ data: source.slice() });
+        const doc = await task.promise;
+        if (cancelled) return;
         const count = doc.numPages;
         const nextMetrics: { width: number; height: number }[] = [];
         for (let pageNumber = 1; pageNumber <= count; pageNumber += 1) {
@@ -69,10 +67,7 @@
           const viewport = page.getViewport({ scale: 1 });
           nextMetrics.push({ width: viewport.width, height: viewport.height });
         }
-        if (cancelled) {
-          await doc.destroy();
-          return;
-        }
+        if (cancelled) return;
         pdf = doc;
         pageCount = count;
         metrics = nextMetrics;
@@ -85,7 +80,7 @@
     })();
     return () => {
       cancelled = true;
-      void doc?.destroy();
+      void task?.destroy().catch((caught: unknown) => console.error('PDF 预览关闭失败', caught));
     };
   });
 

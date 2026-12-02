@@ -379,17 +379,17 @@ nav em { margin-left: auto; min-width: 19px; height: 19px; display: grid; place-
 .api-no-results { min-height: 180px; display: grid; place-items: center; border: 1px dashed var(--line); border-radius: 10px; color: var(--faint); font-size: 12.5px; }
 
 .detail-mode main { height: 100vh; overflow: hidden; }
-.detail-view { height: 100vh; overflow: hidden; background: var(--paper); display: grid; grid-template-rows: auto auto minmax(0, 1fr); }
-.detail-header { min-height: 58px; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--paper) 80%, transparent); backdrop-filter: blur(16px); flex-wrap: wrap; }
+.detail-view { display: flex; flex-direction: column; height: 100vh; overflow: hidden; background: var(--paper); }
+.detail-header { flex: 0 0 auto; min-height: 58px; display: flex; align-items: center; gap: 10px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--paper) 80%, transparent); backdrop-filter: blur(16px); flex-wrap: wrap; }
 .back { width: 32px; height: 32px; display: grid; place-items: center; border: 0; border-radius: 8px; background: transparent; cursor: pointer; transition: background-color .15s ease; }
 .back:hover { background: var(--canvas); }
 .detail-title { min-width: 0; }
 .detail-title strong { display: block; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; font-weight: 650; }
 .params-toggle { margin-top: 2px; border: 0; background: none; color: var(--blue); cursor: pointer; font-size: 12px; font-weight: 650; padding: 0; }
-.params-bar { padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--elevated); color: var(--muted); font-size: 12.5px; }
+.params-bar { flex: 0 0 auto; padding: 8px 16px; border-bottom: 1px solid var(--line); background: var(--elevated); color: var(--muted); font-size: 12.5px; }
 .detail-spacer { flex: 1; }
 .file-switcher { max-width: 220px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper); color: var(--ink); font-size: 12.5px; }
-.viewer { min-height: 0; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.viewer { flex: 1 1 0; min-height: 0; height: 100%; overflow: hidden; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 .source-pane, .result-pane { position: relative; min-width: 0; min-height: 0; overflow: hidden; display: grid; grid-template-rows: 44px minmax(0, 1fr); }
 .source-pane { border-right: 1px solid var(--line); }
 .pane-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 16px; border-bottom: 1px solid var(--line); background: var(--paper); }
@@ -433,10 +433,11 @@ nav em { margin-left: auto; min-width: 19px; height: 19px; display: grid; place-
 .outline-item.page { color: var(--ink); font-weight: 700; margin-top: 6px; }
 .outline-item:hover, .outline-item.active { background: var(--paper); color: var(--blue); }
 
-.pdf-viewer { min-height: 0; height: 100%; overflow: auto; display: grid; justify-items: center; align-content: start; gap: 16px; padding: 16px; }
+.pdf-viewer { width: 100%; min-height: 0; height: 100%; overflow: auto; display: grid; justify-items: center; align-content: start; gap: 16px; padding: 16px; }
+.pdf-viewer:has(> .source-empty) { align-content: center; }
 .pdf-page { position: relative; background: white; box-shadow: var(--shadow-md); }
 .pdf-page canvas { display: block; width: 100%; height: 100%; }
-.image-viewer { min-height: 0; height: 100%; overflow: auto; display: grid; place-items: center; padding: 20px; }
+.image-viewer { width: 100%; min-height: 0; height: 100%; overflow: auto; display: grid; place-items: center; padding: 20px; }
 .image-stack { position: relative; max-width: none; }
 .image-stack img { display: block; width: 100%; height: 100%; background: white; box-shadow: var(--shadow-md); }
 .bbox-layer { position: absolute; inset: 0; }
@@ -572,7 +573,7 @@ nav em { margin-left: auto; min-width: 19px; height: 19px; display: grid; place-
   .api-toc-label { display: none; }
   .api-toc a { flex: 0 0 auto; background: var(--canvas); }
   .log-entry { grid-template-columns: 86px 58px 66px minmax(0, 1fr); gap: 7px; padding-inline: 10px; }
-  .viewer { grid-template-columns: 1fr; overflow: auto; }
+  .viewer { flex: 1 1 auto; height: auto; grid-template-columns: 1fr; overflow: auto; }
   .source-pane, .result-pane { min-height: calc(50vh); overflow: hidden; }
   .source-pane { border-right: 0; border-bottom: 1px solid var(--line); }
   .detail-mode main { overflow: auto; }

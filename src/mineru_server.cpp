@@ -148,7 +148,7 @@ void serve_static(int root, const httplib::Request& request, httplib::Response& 
     if (extension == ".html") {
         response.set_header("Content-Security-Policy",
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' blob:; "
             "object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
     }
     response.status = 200;
