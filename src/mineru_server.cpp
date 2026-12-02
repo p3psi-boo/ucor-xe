@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <cstdio>
@@ -32,9 +33,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unordered_map>
 #include <unistd.h>
+#include <utility>
 
 namespace ucor {
 
@@ -92,6 +95,80 @@ void reply(httplib::Response& response, Json data) {
 void reject(httplib::Response& response, ErrorCode code, const char* message, int status = 200) {
     answer(response, {{"code", static_cast<int>(code)}, {"msg", message},
                       {"trace_id", random_id()}}, status);
+}
+
+using FileDescriptor = std::unique_ptr<int, decltype([](int* fd) {
+    if (*fd >= 0) ::close(*fd);
+    delete fd;
+})>;
+
+void serve_static(int root, const httplib::Request& request, httplib::Response& response) {
+    response.set_header("X-Content-Type-Options", "nosniff");
+    response.status = 404;
+    const std::string_view path = request.path;
+    if (!path.starts_with('/') || (path.size() > 1 && path[1] == '/') ||
+        path.find('\0') != path.npos || path.find('\\') != path.npos) return;
+
+    const auto target = std::string_view(request.target).substr(0, request.target.find('?'));
+    for (auto pos = target.find('%'); pos != target.npos; pos = target.find('%', pos + 3)) {
+        if (target.size() - pos < 3 || !std::isxdigit(static_cast<unsigned char>(target[pos + 1])) ||
+            !std::isxdigit(static_cast<unsigned char>(target[pos + 2]))) return;
+    }
+    auto remaining = path == "/" ? std::string_view("index.html") : path.substr(1);
+    FileDescriptor file;
+    for (;;) {
+        const auto slash = remaining.find('/');
+        const auto segment = remaining.substr(0, slash);
+        if (segment.empty() || segment == "." || segment == "..") return;
+        const auto last = slash == remaining.npos;
+        file.reset(new int(::openat(file ? *file : root, std::string(segment).c_str(),
+                                    O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (last ? O_NONBLOCK : O_DIRECTORY))));
+        if (*file < 0) return;
+        if (last) break;
+        remaining.remove_prefix(slash + 1);
+    }
+    struct stat info{};
+    if (::fstat(*file, &info) != 0 || !S_ISREG(info.st_mode) || !std::in_range<std::size_t>(info.st_size)) return;
+
+    static const std::map<std::string_view, const char*> mime_types{
+        {".html", "text/html; charset=utf-8"}, {".js", "text/javascript; charset=utf-8"},
+        {".mjs", "text/javascript; charset=utf-8"}, {".css", "text/css; charset=utf-8"},
+        {".json", "application/json; charset=utf-8"}, {".svg", "image/svg+xml"},
+        {".png", "image/png"}, {".jpg", "image/jpeg"}, {".jpeg", "image/jpeg"},
+        {".webp", "image/webp"}, {".ico", "image/x-icon"}, {".woff2", "font/woff2"},
+        {".woff", "font/woff"}, {".ttf", "font/ttf"}, {".wasm", "application/wasm"},
+        {".txt", "text/plain; charset=utf-8"}, {".map", "text/plain; charset=utf-8"}
+    };
+    const auto extension = fs::path(remaining).extension().string();
+    const auto mime = mime_types.find(extension);
+    const auto* mime_type = mime == mime_types.end() ? "application/octet-stream" : mime->second;
+    response.set_header("Cache-Control", path.starts_with("/_app/immutable/") ?
+        "public, max-age=31536000, immutable" : extension == ".html" || path == "/openapi.json" ?
+        "no-cache" : "public, max-age=3600");
+    if (extension == ".html") {
+        response.set_header("Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'self'");
+    }
+    response.status = 200;
+    if (request.method == "HEAD") {
+        response.set_content_provider(static_cast<std::size_t>(info.st_size), mime_type, {});
+        response.set_header("Content-Length", std::to_string(info.st_size));
+        return;
+    }
+    response.set_content_provider(static_cast<std::size_t>(info.st_size), mime_type,
+        [file = std::shared_ptr<int>(std::move(file))](std::size_t offset, std::size_t length, httplib::DataSink& sink) {
+            std::array<char, 64 * 1024> buffer;
+            while (length > 0) {
+                const auto count = ::pread(*file, buffer.data(), std::min(length, buffer.size()), static_cast<off_t>(offset));
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0 || !sink.write(buffer.data(), static_cast<std::size_t>(count))) return false;
+                offset += static_cast<std::size_t>(count);
+                length -= static_cast<std::size_t>(count);
+            }
+            return true;
+        });
 }
 
 std::string trim(std::string_view text) {
@@ -1364,14 +1441,23 @@ struct MinerUServer::Impl {
         const std::regex upload_pattern(upload_route);
         const std::regex download_pattern(download_route);
         const auto token = "Bearer " + config.bearer_token;
+        const FileDescriptor web_root(config.web_dir.empty() ? nullptr :
+            new int(::open(config.web_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
         http.set_payload_max_length(kMaxFileBytes);
         http.set_ipv6_v6only(false);
         http.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
+            const std::string_view path = request.path;
+            const auto prefix = path.substr(0, path.find('/', 1));
+            const auto read = request.method == "GET" || request.method == "HEAD";
+            if (read && prefix != "/health" && prefix != "/api" && prefix != "/uploads" && prefix != "/results") {
+                if (!web_root || *web_root < 0) return httplib::Server::HandlerResponse::Unhandled;
+                serve_static(*web_root, request, response);
+                return httplib::Server::HandlerResponse::Handled;
+            }
             if (config.bearer_token.empty() ||
-                (request.method == "GET" && request.path == "/health") ||
+                (read && path == "/health") ||
                 (request.method == "PUT" && std::regex_match(request.path, upload_pattern)) ||
-                ((request.method == "GET" || request.method == "HEAD") &&
-                 std::regex_match(request.path, download_pattern))) {
+                (read && std::regex_match(request.path, download_pattern))) {
                 return httplib::Server::HandlerResponse::Unhandled;
             }
             const auto auth = request.get_header_value("Authorization");
@@ -1458,9 +1544,23 @@ struct MinerUServer::Impl {
                 });
         });
         http.Get("/health", [&](const auto&, auto& res) {
+            res.set_header("Accept-Ranges", "none");
+            std::array<std::size_t, static_cast<std::size_t>(TaskState::failed) + 1> counts{};
+            {
+                std::lock_guard lock(mutex);
+                for (const auto& entry : tasks) ++counts[static_cast<std::size_t>(entry.second->result.state)];
+            }
+            const auto count = [&](TaskState state) { return counts[static_cast<std::size_t>(state)]; };
             const auto& runtime = windows.runtime();
             answer(res, {{"ready", true}, {"status", "ok"}, {"device", runtime.device_name()},
-                         {"backend", runtime.backend_name()}});
+                         {"backend", runtime.backend_name()}, {"model", "Unlimited-OCR-2"},
+                         {"auth_required", !config.bearer_token.empty()}, {"queued_tasks", count(TaskState::pending)},
+                         {"processing_tasks", count(TaskState::converting) + count(TaskState::running)},
+                         {"completed_tasks", count(TaskState::done)}, {"failed_tasks", count(TaskState::failed)},
+                         {"waiting_upload_tasks", count(TaskState::waiting_file)}, {"max_queue_size", kMaxPendingTasks},
+                         {"max_batch_files", kMaxBatchFiles}, {"max_file_bytes", kMaxFileBytes},
+                         {"max_pages", static_cast<std::size_t>(kMaxPages)},
+                         {"task_ttl_sec", static_cast<std::uint64_t>(config.retention_seconds)}});
         });
 
         if (stop.stop_requested()) return;

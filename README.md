@@ -62,6 +62,7 @@
 │   └── window_manager.hpp      # 文档分页、批调度与滑窗管理
 ├── kernels/                    # 18 个 OpenCL C 内核源文件（.cl）
 ├── src/                        # C++20 核心实现与 CLI 入口（main.cpp）
+├── web/                        # Svelte 5 网页界面与 OpenAPI 规范
 └── tools/                      # 模型打包（pack_uocr.py）与参考张量导出脚本（dump_golden.py）
 ```
 
@@ -77,20 +78,30 @@
 
 ### 使用 Nix Flake 构建（推荐）
 
-`flake.nix` 已锁定完整的依赖与 `libocloc.so` 路径（`x86_64-linux`）：
+`flake.nix` 锁定构建依赖与 `libocloc.so` 路径（`x86_64-linux`）。Nix 先获取并校验 npm 依赖缓存，再在沙箱内离线构建前端。默认包包含 `bin/ucor-xe`、`share/ucor-xe/kernels/` 与 `share/ucor-xe/web/`。
 
 ```bash
-# 直接构建发布二进制（输出至 ./result/bin/ucor-xe）
 nix build
+
+# 仅构建网页静态文件
+nix build .#web
 
 # 或进入开发 Shell 手动编译
 nix develop -c cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 nix develop -c cmake --build build
 ```
 
+开发 Shell 提供 Node.js 24。进入 `web/` 后运行 `npm ci` 安装依赖，再运行 `npm run dev`、`npm run check` 或 `npm run build`。
+
 ### 使用系统 CMake 构建
 
-若系统已安装全部依赖库与头文件，可直接通过 CMake 构建：
+若系统已安装全部依赖库与头文件，可直接通过 CMake 构建。若需随程序安装网页界面，请先用 Node.js 24 构建静态文件：
+
+```bash
+(cd web && npm ci && npm run build)
+```
+
+CMake 默认从 `web/build/` 安装网页文件。若使用已有的静态构建，请在配置时传入 `-DUCOR_XE_WEB_BUILD_DIR=/path/to/web-build`，指向包含 `index.html` 的目录。未找到该文件时，CMake 默认跳过网页界面。配置 `-DUCOR_XE_REQUIRE_WEB_UI=ON` 后，缺少该文件会导致配置失败。Nix 默认包启用此选项。
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -148,7 +159,7 @@ python3 tools/pack_uocr.py \
 ucor-xe parse INPUT --model FILE [-o OUTPUT.md|OUTPUT.zip] [--dump-golden DIR] [--profile]
 ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]
 ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
-              [--public-base-url URL] [--data-dir DIR] [--webhook-uid UID] \
+              [--public-base-url URL] [--data-dir DIR] [--web-dir DIR] [--webhook-uid UID] \
               [--retention-seconds 86400] [--allow-insecure-no-auth] [--allow-private-urls]
 ```
 
@@ -173,6 +184,7 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 | `--token` / `UCOR_XE_TOKEN` | `serve` | Bearer 鉴权令牌 |
 | `--public-base-url URL` | `serve` | 对外返回的上传/下载 URL 前缀 |
 | `--data-dir DIR` | `serve` | 任务工作目录（默认 `tasks`） |
+| `--web-dir DIR` / `UCOR_XE_WEB_DIR` | `serve` | 指定网页静态文件目录 |
 | `--webhook-uid UID` / `UCOR_XE_WEBHOOK_UID` | `serve` | 回调校验使用的 `webhook_uid` |
 | `--retention-seconds N` | `serve` | 任务与结果保留时长，默认 `86400` 秒 |
 | `--allow-insecure-no-auth` | `serve` | 允许无 `--token` 监听非回环地址 |
@@ -182,13 +194,30 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 
 ---
 
+## 内置网页界面
+
+`ucor-xe serve` 在 `/` 提供 Svelte 5 静态页面，通过同源 MinerU v4 批量 API 提交文件与查询结果。页面支持拖拽上传 PDF 或图片，可开关公式与表格识别，并指定从 1 开始的页码范围。
+
+浏览器用原生 `DecompressionStream` 解压结果 ZIP。页面可查看 Markdown、KaTeX 公式、表格与 JSON，并对照原始 PDF 或图片。结果支持下载 ZIP 与 Markdown。启用 Bearer 鉴权时，在界面中填写服务端令牌。界面的 API 文档页读取同源 `/openapi.json`。
+
+静态文件目录按以下顺序选择：
+
+1. 显式指定的 `--web-dir DIR`，不自动回退。
+2. `UCOR_XE_WEB_DIR` 环境变量指向的现有目录。
+3. 编译时配置的安装路径，默认为 `${CMAKE_INSTALL_FULL_DATADIR}/ucor-xe/web`。
+4. 可执行文件所在目录的 `../share/ucor-xe/web`。
+
+第 3、4 项仅在目录内存在 `index.html` 时生效。未找到可用目录时，服务只提供 HTTP API。本地开发可显式传入 `--web-dir web/build`。
+
+---
+
 ## HTTP API（MinerU v4 兼容）
 
 `ucor-xe serve` 实现了 MinerU v4 异步任务与批量文件接口：
 
 ### 鉴权与配额约束
 
-- **Bearer 鉴权**：除 `GET /health`、`PUT /uploads/{upload_token}` 与 `GET|HEAD /results/{download_token}.zip` 外，其余接口在配置 `--token` 后均校验 `Authorization: Bearer <token>`（使用恒定时间比对）；鉴权失败返回 HTTP `401` 与 `{"success":false,"msgCode":"A0202","msg":"user authenticate failed"}`。
+- **Bearer 鉴权**：配置 `--token` 或 `UCOR_XE_TOKEN` 后，MinerU v4 接口校验 `Authorization: Bearer <token>`（使用恒定时间比对）。静态文件、`GET /health`、`PUT /uploads/{upload_token}` 与 `GET|HEAD /results/{download_token}.zip` 不校验 Bearer 令牌。鉴权失败返回 HTTP `401` 与 `{"success":false,"msgCode":"A0202","msg":"user authenticate failed"}`。
 - **服务约束**：
   - 待处理任务队列上限：`256`（`kMaxPendingTasks`），超出返回错误码 `-60009`。
   - 单次批量上限：`50` 个文件（`kMaxBatchFiles`）。
@@ -199,7 +228,7 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 
 | 方法 | 路径 | 说明 |
 | :--- | :--- | :--- |
-| `GET` | `/health` | 健康检查，返回 `ready`、`status`、`device` 与 `backend` |
+| `GET` | `/health` | 健康检查，返回就绪状态、设备、模型、鉴权状态、任务计数与限额 |
 | `POST` | `/api/v4/extract/task` | 提交单个 URL 文档解析任务，返回 `task_id` |
 | `GET` | `/api/v4/extract/task/{task_id}` | 查询单任务状态（`pending` / `converting` / `running` / `done` / `failed`）、页进度与 `full_zip_url` |
 | `POST` | `/api/v4/file-urls/batch` | 申请本地文件直传预签名 URL（返回 `batch_id` 与 `file_urls`） |
@@ -207,6 +236,12 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 | `POST` | `/api/v4/extract/task/batch` | 批量提交 URL 解析任务，返回 `batch_id` |
 | `GET` | `/api/v4/extract-results/batch/{batch_id}` | 批量查询各文件解析状态与结果压缩包 URL |
 | `GET` | `/results/{download_token}.zip` | 下载解析结果 ZIP 压缩包 |
+
+### 健康检查字段
+
+- `ready`、`status` 表示就绪状态；`device`、`backend`、`model` 标识运行设备、后端与模型。配置 Bearer 令牌时，`auth_required` 为 `true`。
+- `queued_tasks`、`processing_tasks`、`completed_tasks`、`failed_tasks`、`waiting_upload_tasks` 分别统计排队、处理中、已完成、失败与等待上传的任务。计数只包含当前保留的任务。
+- `max_queue_size`、`max_batch_files`、`max_file_bytes`、`max_pages` 分别表示队列、每批文件数、单文件字节数与单文件页数上限。`task_ttl_sec` 为任务保留秒数。
 
 ### 结果 ZIP 包结构
 

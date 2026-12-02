@@ -64,12 +64,12 @@ struct Arguments {
 constexpr std::string_view usage =
     "ucor-xe parse INPUT --model FILE [-o OUTPUT.md|OUTPUT.zip] [--dump-golden DIR] [--profile]\n"
     "ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN]\n"
-    "              [--public-base-url URL] [--data-dir DIR] [--webhook-uid UID]\n"
+    "              [--public-base-url URL] [--data-dir DIR] [--web-dir DIR] [--webhook-uid UID]\n"
     "              [--retention-seconds 86400] [--allow-insecure-no-auth] [--allow-private-urls]\n"
     "ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]\n"
     "v2 options: [--batch-pages N (1..16, default 15) | --strict-serial] [--w4a8] [--no-cmd-buf]\n"
     "parse and serve accept --no-speculative. All commands accept --kernels DIR and --backend auto|l0|ocl (default auto).\n"
-    "UCOR_XE_MODEL can supply --model.\n";
+    "UCOR_XE_MODEL can supply --model. UCOR_XE_WEB_DIR can supply --web-dir.\n";
 
 std::uint32_t bounded_number(std::string_view value, std::uint32_t maximum, std::string_view flag) {
     std::uint32_t number = 0;
@@ -92,6 +92,7 @@ Arguments arguments(int argc, char** argv) {
     if (const auto* uid = std::getenv("UCOR_XE_WEBHOOK_UID")) options.server.webhook_uid = uid;
     if (const auto* token = std::getenv("UCOR_XE_TOKEN")) options.server.bearer_token = token;
     bool explicit_batch = false;
+    bool explicit_web_dir = false;
     for (int index = 2; index < argc; ++index) {
         const std::string_view flag = argv[index];
         const auto value = [&]() -> std::string_view {
@@ -121,7 +122,10 @@ Arguments arguments(int argc, char** argv) {
         } else if (options.command == Command::serve && flag == "--token") options.server.bearer_token = value();
         else if (options.command == Command::serve && flag == "--public-base-url") options.server.public_base_url = value();
         else if (options.command == Command::serve && flag == "--data-dir") options.server.work_dir = value();
-        else if (options.command == Command::serve && flag == "--webhook-uid") options.server.webhook_uid = value();
+        else if (options.command == Command::serve && flag == "--web-dir") {
+            options.server.web_dir = value();
+            explicit_web_dir = true;
+        } else if (options.command == Command::serve && flag == "--webhook-uid") options.server.webhook_uid = value();
         else if (options.command == Command::serve && flag == "--allow-insecure-no-auth") options.server.allow_insecure_no_auth = true;
         else if (options.command == Command::serve && flag == "--allow-private-urls") options.server.allow_private_urls = true;
         else if (options.command == Command::serve && flag == "--retention-seconds") {
@@ -144,7 +148,27 @@ Arguments arguments(int argc, char** argv) {
     if (options.command == Command::parse && options.input.empty()) {
         throw std::invalid_argument("parse requires a PDF or image");
     }
-    if (options.command == Command::serve) options.server.validate();
+    if (options.command == Command::serve) {
+        options.server.validate();
+        if (!explicit_web_dir) {
+            std::error_code error;
+            const auto use_web_build = [&](const fs::path& dir) {
+                if (options.server.web_dir.empty() && fs::is_regular_file(dir / "index.html", error)) {
+                    options.server.web_dir = dir;
+                }
+            };
+            if (const auto* dir = std::getenv("UCOR_XE_WEB_DIR"); dir && fs::is_directory(dir, error)) {
+                options.server.web_dir = dir;
+            }
+#ifdef UCOR_XE_WEB_DIR
+            use_web_build(UCOR_XE_WEB_DIR);
+#endif
+            if (options.server.web_dir.empty()) {
+                const auto exe = fs::read_symlink("/proc/self/exe", error);
+                if (!error) use_web_build(exe.parent_path() / "../share/ucor-xe/web");
+            }
+        }
+    }
     if (options.model.empty()) {
         throw std::invalid_argument("--model FILE is required");
     }

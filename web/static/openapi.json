@@ -1,0 +1,478 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ucor-xe · Unlimited-OCR-2 API",
+    "version": "4.0.0",
+    "summary": "MinerU v4 兼容文档解析服务接口",
+    "description": "基于 Intel Arc GPU（Level Zero / OpenCL）的本地文档解析服务，提供与 MinerU v4 兼容的批量文件上传、异步解析、状态轮询与 ZIP 产物下载接口。"
+  },
+  "tags": [
+    {
+      "name": "系统状态",
+      "description": "服务健康检查、硬件后端与运行配额查询"
+    },
+    {
+      "name": "批量文件解析",
+      "description": "本地文件直传与批量结果查询（推荐用于本地 PDF / 图片）"
+    },
+    {
+      "name": "URL 解析任务",
+      "description": "通过远程文件 URL 提交单文件或批量解析任务"
+    },
+    {
+      "name": "文件传输",
+      "description": "预签名上传与解析结果 ZIP 产物下载（免 Bearer 鉴权）"
+    }
+  ],
+  "paths": {
+    "/health": {
+      "get": {
+        "tags": ["系统状态"],
+        "summary": "获取服务健康状态与配额限制",
+        "description": "返回推理设备、后端类型、鉴权开关、实时任务队列统计及服务端文件/页数/保留期限制。此接口免鉴权。",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "服务状态 JSON",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/HealthResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v4/file-urls/batch": {
+      "post": {
+        "tags": ["批量文件解析"],
+        "summary": "申请批量本地文件上传链接",
+        "description": "提交文件元数据与解析参数（公式、表格、1-based 页码范围），返回 batch_id 与逐文件 PUT 上传 URL。",
+        "operationId": "createBatchUploadUrls",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/BatchFileUrlsRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "业务响应（code 为 0 表示成功；非 0 表示参数、队列或业务错误）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchFileUrlsResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "未提供有效 Bearer Token（msgCode: A0202）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/uploads/{upload_token}": {
+      "put": {
+        "tags": ["文件传输"],
+        "summary": "上传单个原始文件字节",
+        "description": "向 /api/v4/file-urls/batch 返回的预签名路径直接 PUT 原始文件二进制内容（不使用 FormData，不携带 Authorization 头）。",
+        "operationId": "uploadFileBytes",
+        "parameters": [
+          {
+            "name": "upload_token",
+            "in": "path",
+            "required": true,
+            "description": "由申请接口分配的一次性上传令牌",
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": { "type": "string", "format": "binary" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "上传成功并自动入队解析" },
+          "403": { "description": "上传链接已过期" },
+          "409": { "description": "当前文件正在上传中，请勿并发重复上传" },
+          "413": { "description": "文件大小超过服务端限制（默认 200 MiB）" }
+        }
+      }
+    },
+    "/api/v4/extract-results/batch/{batch_id}": {
+      "get": {
+        "tags": ["批量文件解析"],
+        "summary": "查询批量解析进度与结果链接",
+        "description": "轮询批次内每个文件的实时状态（waiting-file / pending / converting / running / done / failed）、页级进度及 full_zip_url。",
+        "operationId": "getBatchExtractResults",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "batch_id",
+            "in": "path",
+            "required": true,
+            "description": "批次 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "批次任务结果（code 为 -60012 表示批次不存在或已过期）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchExtractResultsResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "未提供有效 Bearer Token（msgCode: A0202）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v4/extract/task": {
+      "post": {
+        "tags": ["URL 解析任务"],
+        "summary": "提交单个远程 URL 解析任务",
+        "description": "通过可访问的文件 URL 创建单文件异步解析任务，返回 task_id。",
+        "operationId": "createUrlExtractTask",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UrlTaskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "任务创建结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UrlTaskCreateResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "未提供有效 Bearer Token（msgCode: A0202）"
+          }
+        }
+      }
+    },
+    "/api/v4/extract/task/batch": {
+      "post": {
+        "tags": ["URL 解析任务"],
+        "summary": "提交批量远程 URL 解析任务",
+        "description": "通过多个远程文件 URL 批量创建异步解析任务，返回 batch_id。",
+        "operationId": "createBatchUrlExtractTask",
+        "security": [{ "BearerAuth": [] }],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/BatchUrlTaskRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "批次创建结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BatchUrlTaskCreateResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "未提供有效 Bearer Token（msgCode: A0202）"
+          }
+        }
+      }
+    },
+    "/api/v4/extract/task/{task_id}": {
+      "get": {
+        "tags": ["URL 解析任务"],
+        "summary": "查询单个 URL 解析任务状态",
+        "description": "按 task_id 查询单个任务的状态、解析进度与结果 ZIP 下载地址。",
+        "operationId": "getUrlExtractTask",
+        "security": [{ "BearerAuth": [] }],
+        "parameters": [
+          {
+            "name": "task_id",
+            "in": "path",
+            "required": true,
+            "description": "任务 ID",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "单任务状态与结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SingleTaskResultResponse" }
+              }
+            }
+          },
+          "401": {
+            "description": "未提供有效 Bearer Token（msgCode: A0202）"
+          }
+        }
+      }
+    },
+    "/results/{download_token}.zip": {
+      "get": {
+        "tags": ["文件传输"],
+        "summary": "下载解析结果 ZIP 压缩包",
+        "description": "下载包含 full.md、layout.json、*_content_list.json 与 *_model.json 的 ZIP 产物。此接口免 Bearer 鉴权。",
+        "operationId": "downloadResultZip",
+        "parameters": [
+          {
+            "name": "download_token",
+            "in": "path",
+            "required": true,
+            "description": "结果下载令牌",
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "application/zip 压缩包",
+            "content": {
+              "application/zip": {
+                "schema": { "type": "string", "format": "binary" }
+              }
+            }
+          },
+          "404": { "description": "结果不存在或已超出保留时间" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "BearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "当 /health 返回 auth_required=true 时，所有 /api/v4/* 请求须携带 Authorization: Bearer <token>。"
+      }
+    },
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "required": ["ready", "status", "device", "backend", "model", "auth_required"],
+        "properties": {
+          "ready": { "type": "boolean", "description": "模型与推理引擎是否就绪" },
+          "status": { "type": "string", "description": "服务健康状态（ok）" },
+          "device": { "type": "string", "description": "推理设备名称" },
+          "backend": { "type": "string", "description": "推理后端（l0 / opencl）" },
+          "model": { "type": "string", "description": "当前加载模型名称" },
+          "auth_required": { "type": "boolean", "description": "是否要求 Bearer 鉴权" },
+          "queued_tasks": { "type": "integer", "description": "当前排队任务数" },
+          "processing_tasks": { "type": "integer", "description": "正在处理任务数" },
+          "completed_tasks": { "type": "integer", "description": "已完成任务数" },
+          "failed_tasks": { "type": "integer", "description": "已失败任务数" },
+          "waiting_upload_tasks": { "type": "integer", "description": "等待上传文件的任务数" },
+          "max_queue_size": { "type": "integer", "description": "最大排队容量" },
+          "max_batch_files": { "type": "integer", "description": "单批次最大文件数" },
+          "max_file_bytes": { "type": "integer", "description": "单文件最大字节数" },
+          "max_pages": { "type": "integer", "description": "单文档最大页数" },
+          "task_ttl_sec": { "type": "integer", "description": "任务与产物保留秒数" }
+        }
+      },
+      "BatchFileItem": {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+          "name": { "type": "string", "description": "原始文件名（含扩展名）" },
+          "data_id": { "type": "string", "description": "客户端自定义文件标识" },
+          "page_ranges": { "type": "string", "description": "1-based 页码范围，如 1-5 或 3--1（全部页时省略）" }
+        }
+      },
+      "BatchFileUrlsRequest": {
+        "type": "object",
+        "required": ["files"],
+        "properties": {
+          "enable_formula": { "type": "boolean", "default": true, "description": "是否启用公式识别" },
+          "enable_table": { "type": "boolean", "default": true, "description": "是否启用表格识别" },
+          "files": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/BatchFileItem" }
+          }
+        }
+      },
+      "BatchFileUrlsResponse": {
+        "type": "object",
+        "required": ["code", "msg"],
+        "properties": {
+          "code": { "type": "integer", "description": "0 表示成功，非 0 表示业务错误" },
+          "msg": { "type": "string", "description": "状态或错误说明" },
+          "msgCode": { "type": "string", "description": "错误代码（如 A0202）" },
+          "trace_id": { "type": "string", "description": "请求追踪 ID" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "batch_id": { "type": "string" },
+              "file_urls": { "type": "array", "items": { "type": "string" } }
+            }
+          }
+        }
+      },
+      "ExtractProgress": {
+        "type": "object",
+        "properties": {
+          "extracted_pages": { "type": "integer", "description": "已解析页数" },
+          "total_pages": { "type": "integer", "description": "总页数" },
+          "start_time": { "type": "string", "description": "开始解析时间" }
+        }
+      },
+      "ExtractResultItem": {
+        "type": "object",
+        "required": ["file_name", "state"],
+        "properties": {
+          "file_name": { "type": "string" },
+          "state": {
+            "type": "string",
+            "enum": ["waiting-file", "pending", "converting", "running", "done", "failed"]
+          },
+          "err_msg": { "type": "string" },
+          "err_code": { "type": ["integer", "null"], "description": "业务错误码" },
+          "data_id": { "type": "string" },
+          "full_zip_url": { "type": "string" },
+          "extract_progress": { "$ref": "#/components/schemas/ExtractProgress" }
+        }
+      },
+      "BatchExtractResultsResponse": {
+        "type": "object",
+        "required": ["code", "msg"],
+        "properties": {
+          "code": { "type": "integer" },
+          "msg": { "type": "string" },
+          "trace_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "batch_id": { "type": "string" },
+              "extract_result": {
+                "type": "array",
+                "items": { "$ref": "#/components/schemas/ExtractResultItem" }
+              }
+            }
+          }
+        }
+      },
+      "UrlTaskRequest": {
+        "type": "object",
+        "required": ["url"],
+        "properties": {
+          "url": { "type": "string", "format": "uri", "description": "待解析文件的可访问 URL" },
+          "data_id": { "type": "string" },
+          "enable_formula": { "type": "boolean", "default": true },
+          "enable_table": { "type": "boolean", "default": true },
+          "page_ranges": { "type": "string", "description": "1-based 页码范围" }
+        }
+      },
+      "UrlTaskCreateResponse": {
+        "type": "object",
+        "required": ["code", "msg"],
+        "properties": {
+          "code": { "type": "integer" },
+          "msg": { "type": "string" },
+          "trace_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "task_id": { "type": "string" }
+            }
+          }
+        }
+      },
+      "BatchUrlTaskRequest": {
+        "type": "object",
+        "required": ["files"],
+        "properties": {
+          "enable_formula": { "type": "boolean", "default": true },
+          "enable_table": { "type": "boolean", "default": true },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["url"],
+              "properties": {
+                "url": { "type": "string", "format": "uri" },
+                "data_id": { "type": "string" },
+                "page_ranges": { "type": "string" }
+              }
+            }
+          }
+        }
+      },
+      "BatchUrlTaskCreateResponse": {
+        "type": "object",
+        "required": ["code", "msg"],
+        "properties": {
+          "code": { "type": "integer" },
+          "msg": { "type": "string" },
+          "trace_id": { "type": "string" },
+          "data": {
+            "type": "object",
+            "properties": {
+              "batch_id": { "type": "string" }
+            }
+          }
+        }
+      },
+      "SingleTaskResultData": {
+        "type": "object",
+        "required": ["task_id", "state"],
+        "properties": {
+          "task_id": { "type": "string" },
+          "state": {
+            "type": "string",
+            "enum": ["pending", "converting", "running", "done", "failed"]
+          },
+          "err_msg": { "type": "string" },
+          "err_code": { "type": ["integer", "null"], "description": "业务错误码" },
+          "data_id": { "type": "string" },
+          "full_zip_url": { "type": "string" },
+          "extract_progress": { "$ref": "#/components/schemas/ExtractProgress" }
+        }
+      },
+      "SingleTaskResultResponse": {
+        "type": "object",
+        "required": ["code", "msg"],
+        "properties": {
+          "code": { "type": "integer" },
+          "msg": { "type": "string" },
+          "trace_id": { "type": "string" },
+          "data": { "$ref": "#/components/schemas/SingleTaskResultData" }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "integer" },
+          "msg": { "type": "string" },
+          "msgCode": { "type": "string" },
+          "trace_id": { "type": "string" }
+        }
+      }
+    }
+  }
+}

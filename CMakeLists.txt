@@ -6,6 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 add_compile_options(-O3 -Wall -Wextra -Werror)
 
+option(UCOR_XE_REQUIRE_WEB_UI "Require prebuilt static web UI during configure" OFF)
+set(UCOR_XE_WEB_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/web/build" CACHE PATH "Built Web UI directory")
+if(UCOR_XE_REQUIRE_WEB_UI AND NOT EXISTS "${UCOR_XE_WEB_BUILD_DIR}/index.html")
+    message(FATAL_ERROR "Missing static web UI index.html in ${UCOR_XE_WEB_BUILD_DIR}")
+endif()
+
 include(GNUInstallDirs)
 find_package(OpenCL REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
@@ -57,7 +63,13 @@ target_link_libraries(ucor_xe_core
 
 add_executable(ucor-xe src/main.cpp)
 target_link_libraries(ucor-xe PRIVATE ucor_xe_core)
-target_compile_definitions(ucor-xe PRIVATE UCOR_XE_KERNEL_DIR="${CMAKE_INSTALL_FULL_DATADIR}/ucor-xe/kernels")
+target_compile_definitions(ucor-xe PRIVATE
+    UCOR_XE_KERNEL_DIR="${CMAKE_INSTALL_FULL_DATADIR}/ucor-xe/kernels"
+    UCOR_XE_WEB_DIR="${CMAKE_INSTALL_FULL_DATADIR}/ucor-xe/web"
+)
 
 install(TARGETS ucor-xe RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY kernels/ DESTINATION "${CMAKE_INSTALL_DATADIR}/ucor-xe/kernels")
+if(EXISTS "${UCOR_XE_WEB_BUILD_DIR}/index.html")
+    install(DIRECTORY "${UCOR_XE_WEB_BUILD_DIR}/" DESTINATION "${CMAKE_INSTALL_DATADIR}/ucor-xe/web")
+endif()

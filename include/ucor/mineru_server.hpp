@@ -173,6 +173,7 @@ struct ServerConfig {
     std::string bearer_token;
     std::string webhook_uid;
     std::filesystem::path work_dir = "tasks";
+    std::filesystem::path web_dir;
     std::uint32_t retention_seconds = 86400;
     bool allow_insecure_no_auth = false;
     bool allow_private_urls = false;
