@@ -1,5 +1,7 @@
 #include "ucor/vision_encoder.hpp"
 
+#include "resource_budget.hpp"
+
 #include "ucor/kernels.hpp"
 #include "ucor/llm_engine.hpp"
 #include "ucor/uocr_loader.hpp"
@@ -433,6 +435,41 @@ VisionEncoder::VisionEncoder(Runtime& runtime, const Model& model)
     : impl_(std::make_unique<Impl>(runtime, model)) {}
 
 VisionEncoder::~VisionEncoder() = default;
+
+std::uint32_t VisionEncoder::max_token_count(U document_pages) const {
+    U count = kGlobalTokens;
+    if (document_pages == 1) {
+        for (const auto& [cols, rows] : impl_->model.preprocess_candidates())
+            count = std::max(count, kGlobalTokens + kLocalGridSide * rows * (kLocalGridSide * cols + 1));
+    }
+    return count;
+}
+
+std::uint64_t VisionEncoder::transient_host_bytes(U document_pages, bool golden) const {
+    constexpr auto rgb = std::uint64_t{3};
+    constexpr auto input = engine::kRasterRoundedSide;
+    const auto resize_bytes = [&](U width, U height) {
+        const auto size = std::max(width, height);
+        const auto taps = 2 * (4 * (static_cast<std::uint64_t>(input) + size) + size);
+        return rgb * width * input + size * (sizeof(Filter) + sizeof(std::size_t)) +
+               taps * (sizeof(double) + sizeof(int)) + rgb * width * sizeof(int);
+    };
+    const auto canvas = rgb * kGlobalImageSize * kGlobalImageSize;
+    auto bytes = canvas + std::max(resize_bytes(kGlobalImageSize, kGlobalImageSize),
+                                  golden ? std::uint64_t{max_token_count(document_pages)} * kHidden * sizeof(Half) : 0);
+    if (document_pages == 1) {
+        for (const auto& [cols, rows] : impl_->model.preprocess_candidates()) {
+            const auto width = cols * kLocalImageSize;
+            const auto height = rows * kLocalImageSize;
+            const auto tiles = rgb * width * height;
+            bytes = std::max(bytes, tiles + std::max(resize_bytes(width, height), golden ? tiles : 0));
+        }
+        constexpr auto positions = (64 * 64 + 40 * 40) * 768ULL * sizeof(Half) +
+                                   64 * 40 * 768ULL * sizeof(float);
+        bytes = std::max<std::uint64_t>(bytes, positions + resize_bytes(40, 40));
+    }
+    return bytes;
+}
 
 std::uint32_t VisionEncoder::token_count(const PageRgb8& page, U document_page_count) const {
     if (!page.width || !page.height || page.row_bytes < std::uint64_t{page.width} * 3 ||

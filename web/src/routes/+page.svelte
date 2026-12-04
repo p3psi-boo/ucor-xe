@@ -45,6 +45,7 @@
     getBatchExtractResults,
     getHealth,
     requestBatchUploadUrls,
+    resolveResultUrl,
     uploadFileToUrl
   } from '$lib/api';
   import { isEditableTarget, isRenderableBbox } from '$lib/bbox';
@@ -95,7 +96,9 @@
     ThemePreference,
     Toast
   } from '$lib/types';
-  import { parseZipArtifacts } from '$lib/zip';
+  import { MAX_PREVIEW_ZIP_BYTES, PreviewTooLargeError, parseZipArtifacts } from '$lib/zip';
+
+  const MAX_PREVIEW_PDF_BYTES = 64 * 1024 * 1024;
 
   type View = 'new' | 'tasks' | 'api' | 'detail';
   type ResultTab = 'markdown' | 'json';
@@ -121,6 +124,8 @@
   let originalFile = $state<File | null>(null);
   let originalUrl = $state('');
   let originalPdfData = $state<Uint8Array | null>(null);
+  let originalPreviewSkippedReason = $state('');
+  let hasCachedZip = $state(false);
   let copied = $state(false);
   let zipDownloading = $state(false);
   let fileInput = $state<HTMLInputElement>();
@@ -145,21 +150,16 @@
   let toastSeq = 0;
   let loadTaskSeq = 0;
   let loadOriginalSeq = 0;
-  let artifactErrors = $state<Record<string, string>>({});
-  let pdfPageCounts = $state<Record<string, number>>({});
-
-  function fileKey(file: File): string {
-    return `${file.name}:${file.size}:${file.lastModified}`;
-  }
+  let artifactErrors = $state<Record<string, { message: string; tooLarge: boolean }>>({});
 
   function taskDataId(task: TaskRecord | null, index: number): string {
     return task?.data_ids?.[index] ?? task?.file_states?.[index]?.data_id ?? '';
   }
 
-  function setArtifactError(taskId: string, dataId: string, message: string): void {
+  function setArtifactError(taskId: string, dataId: string, message: string, tooLarge = false): void {
     const key = `${taskId}:${dataId}`;
     if (message) {
-      artifactErrors = { ...artifactErrors, [key]: message };
+      artifactErrors = { ...artifactErrors, [key]: { message, tooLarge } };
     } else if (key in artifactErrors) {
       const next = { ...artifactErrors };
       delete next[key];
@@ -194,7 +194,7 @@
     result && selectedDataId ? result.results[selectedDataId] : undefined
   );
   const selectedArtifactError = $derived(
-    selectedTaskId && selectedDataId ? artifactErrors[`${selectedTaskId}:${selectedDataId}`] ?? '' : ''
+    selectedTaskId && selectedDataId ? artifactErrors[`${selectedTaskId}:${selectedDataId}`] ?? null : null
   );
   const resultBlocks = $derived(selectedArtifact ? interactiveBlocks(selectedArtifact) : []);
   const selectedLayoutPages = $derived(selectedArtifact ? layoutPages(selectedArtifact) : []);
@@ -211,9 +211,14 @@
   const optionsDirty = $derived(isOptionsChanged(options));
   const maxBatchFiles = $derived(health?.max_batch_files ?? 50);
   const maxFileBytes = $derived(health?.max_file_bytes ?? 209715200);
-  const maxPages = $derived(health?.max_pages ?? 200);
-  const oversizedPdfFiles = $derived(
-    files.filter((file) => (pdfPageCounts[fileKey(file)] ?? 0) > maxPages)
+  const maxPages = $derived(health ? health.max_pages : null);
+  const canDownloadZip = $derived(
+    Boolean(
+      selectedTask &&
+        (selectedTask.status !== 'expired'
+          ? selectedFileState?.full_zip_url || hasCachedZip
+          : hasCachedZip)
+    )
   );
   const isPdfOriginal = $derived(
     Boolean(originalFile && (originalFile.type === 'application/pdf' || /\.pdf$/i.test(originalFile.name)))
@@ -345,12 +350,17 @@
       try {
         const cachedBlob = await loadZip(record.task_id, dataId).catch(() => undefined);
         if (cachedBlob) {
+          if (cachedBlob.size > MAX_PREVIEW_ZIP_BYTES) {
+            throw new PreviewTooLargeError();
+          }
           try {
             current.results[dataId] = await parseZipArtifacts(await cachedBlob.arrayBuffer());
             changed = true;
             continue;
           } catch (caught) {
-            if (record.status === 'expired' || !item.full_zip_url) throw caught;
+            if (caught instanceof PreviewTooLargeError || record.status === 'expired' || !item.full_zip_url) {
+              throw caught;
+            }
           }
         }
 
@@ -366,7 +376,8 @@
         setArtifactError(
           record.task_id,
           dataId,
-          caught instanceof Error ? caught.message : '结果压缩包读取或解析失败'
+          caught instanceof Error ? caught.message : '结果压缩包读取或解析失败',
+          caught instanceof PreviewTooLargeError
         );
       }
     }
@@ -392,7 +403,7 @@
           updates.set(task_id, { error: caught });
         }
       }));
-      const hydrateTaskIds: string[] = [];
+      let hydrateTarget: { taskId: string; dataId: string } | null = null;
       const next = tasks.map((current): TaskRecord => {
         const update = updates.get(current.task_id);
         if (!update || current.status === 'expired') return current;
@@ -401,24 +412,35 @@
             handleAuthFailure(update.error.message);
           }
           if (update.error instanceof BatchExpiredError) {
-            if (selectedTaskId === current.task_id) hydrateTaskIds.push(current.task_id);
+            if (view === 'detail' && selectedTaskId === current.task_id && selectedDataId) {
+              hydrateTarget = { taskId: current.task_id, dataId: selectedDataId };
+            }
             return { ...current, status: 'expired', error: update.error.message };
           }
           return current;
         }
         const merged = mergeBatchResults(current, update.fileStates);
-        if (merged.file_states.some((item) => item.state === 'done')) {
-          hydrateTaskIds.push(current.task_id);
+        if (view === 'detail' && selectedTaskId === current.task_id && selectedDataId) {
+          const targetState = merged.file_states.find((item) => item.data_id === selectedDataId);
+          const errKey = `${current.task_id}:${selectedDataId}`;
+          if (
+            targetState?.state === 'done' &&
+            !result?.results?.[selectedDataId] &&
+            !(errKey in artifactErrors)
+          ) {
+            hydrateTarget = { taskId: current.task_id, dataId: selectedDataId };
+          }
         }
         return merged;
       });
       if (next.some((task, index) => task !== tasks[index])) persist(next);
 
-      await Promise.all(hydrateTaskIds.map(async (taskId) => {
-        const cached = await loadResult(taskId).catch(() => undefined);
-        const current = tasks.find((task) => task.task_id === taskId);
-        if (current) await hydrateDoneFiles(current, cached);
-      }));
+      if (hydrateTarget) {
+        const target: { taskId: string; dataId: string } = hydrateTarget;
+        const cached = await loadResult(target.taskId).catch(() => undefined);
+        const current = tasks.find((task) => task.task_id === target.taskId);
+        if (current) await hydrateDoneFiles(current, cached, target.dataId);
+      }
     } finally {
       refreshing = false;
     }
@@ -465,25 +487,6 @@
       files = unique;
     }
 
-    const pageLimit = maxPages;
-    if (files.some((file) => file.type === 'application/pdf' || /\.pdf$/i.test(file.name))) {
-      const { countPdfPages } = await import('$lib/pdf');
-      const nextCounts = { ...pdfPageCounts };
-      for (const file of files) {
-        if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
-          const pages = await countPdfPages(file);
-          if (pages && pages > 0) {
-            nextCounts[fileKey(file)] = pages;
-          }
-          if (pages && pages > pageLimit) {
-            messages.push(
-              `${file.name} 共 ${pages} 页，超过服务端单文档上限（${pageLimit} 页），请先拆分 PDF 后再上传`
-            );
-          }
-        }
-      }
-      pdfPageCounts = nextCounts;
-    }
     notices = messages;
   }
 
@@ -506,7 +509,12 @@
   function setAllPages(all: boolean): void {
     options = all
       ? { ...options, allPages: true, startPage: 1, endPage: null }
-      : { ...options, allPages: false, startPage: Math.max(1, options.startPage), endPage: options.endPage ?? Math.min(maxPages, 10) };
+      : {
+          ...options,
+          allPages: false,
+          startPage: Math.max(1, options.startPage),
+          endPage: options.endPage ?? (maxPages !== null ? Math.min(maxPages, 10) : 10)
+        };
   }
 
   async function submitFilesBatch(submittedFiles: File[], snapshot: SubmitOptions): Promise<void> {
@@ -542,7 +550,11 @@
         options: { ...snapshot }
       };
 
-      await saveFiles(batch_id, data_ids, submittedFiles);
+      try {
+        await saveFiles(batch_id, data_ids, submittedFiles);
+      } catch {
+        pushToast('原文件本地缓存失败（可能超出浏览器存储配额），不影响继续上传解析', 'info');
+      }
       persist([record, ...tasks.filter((task) => task.task_id !== batch_id)]);
       files = [];
       notices = [];
@@ -598,12 +610,6 @@
 
   async function createTask(): Promise<void> {
     if (files.length === 0 || submitting) return;
-    if (oversizedPdfFiles.length > 0) {
-      reportError(
-        `${oversizedPdfFiles.map((file) => file.name).join('、')} 超过单文档 ${maxPages} 页上限，请先拆分 PDF 后再提交`
-      );
-      return;
-    }
     await submitFilesBatch([...files], { ...options });
   }
 
@@ -632,7 +638,10 @@
     result ??= cached ?? null;
 
     const currentTask = tasks.find((task) => task.task_id === targetTaskId);
-    if (currentTask) await hydrateDoneFiles(currentTask, result ?? undefined);
+    const targetDataId = taskDataId(currentTask ?? null, selectedFileIndex);
+    if (currentTask && targetDataId) {
+      await hydrateDoneFiles(currentTask, result ?? undefined, targetDataId);
+    }
 
     if (requestSeq === loadTaskSeq && selectedTaskId === targetTaskId) {
       resultLoading = false;
@@ -655,6 +664,21 @@
     selectedFileIndex = index;
     selectedBlockIndex = null;
     sourceZoom = 1;
+    const targetTask = selectedTask;
+    const targetDataId = taskDataId(targetTask, index);
+    if (!targetTask || !targetDataId) return;
+    const targetState =
+      targetTask.file_states.find((item) => item.data_id === targetDataId) ??
+      targetTask.file_states[index];
+    const hasArtifact = Boolean(result?.results?.[targetDataId]);
+    const hasError = `${targetTask.task_id}:${targetDataId}` in artifactErrors;
+    if (
+      !hasArtifact &&
+      !hasError &&
+      (targetTask.status === 'expired' || targetState?.state === 'done')
+    ) {
+      void retrySelectedArtifact();
+    }
   }
 
   async function loadOriginal(taskId: string, dataId: string): Promise<void> {
@@ -663,17 +687,27 @@
     originalFile = null;
     originalUrl = '';
     originalPdfData = null;
+    originalPreviewSkippedReason = '';
+    hasCachedZip = false;
     pdfPage = 1;
     pdfPages = 0;
     pdfJumpRequest = null;
     if (!dataId) return;
-    const loaded = (await loadFile(taskId, dataId).catch(() => undefined)) ?? null;
+    const [loaded, cachedZip] = await Promise.all([
+      loadFile(taskId, dataId).catch(() => undefined),
+      loadZip(taskId, dataId).catch(() => undefined)
+    ]);
     if (requestSeq !== loadOriginalSeq || selectedTaskId !== taskId || selectedDataId !== dataId) {
       return;
     }
-    originalFile = loaded;
+    hasCachedZip = Boolean(cachedZip);
+    originalFile = loaded ?? null;
     if (!loaded) return;
     if (loaded.type === 'application/pdf' || /\.pdf$/i.test(loaded.name)) {
+      if (loaded.size > MAX_PREVIEW_PDF_BYTES) {
+        originalPreviewSkippedReason = `原 PDF 文件较大（${formatSize(loaded.size)}，超过 64 MB 预览上限），已跳过浏览器内嵌预览，不影响右侧 OCR 结果查看与下载`;
+        return;
+      }
       const buffer = await loaded.arrayBuffer().catch(() => null);
       if (!buffer || requestSeq !== loadOriginalSeq || selectedTaskId !== taskId || selectedDataId !== dataId) {
         return;
@@ -700,6 +734,7 @@
   }
 
   async function exportZip(): Promise<void> {
+    const targetTask = selectedTask;
     const targetTaskId = selectedTaskId;
     const targetDataId = selectedDataId;
     const targetFileName = selectedArtifactName;
@@ -707,22 +742,24 @@
     if (!targetTaskId || !targetDataId || zipDownloading) return;
     zipDownloading = true;
     try {
-      let blob: Blob | undefined;
-      try {
-        blob = await loadZip(targetTaskId, targetDataId);
-      } catch {
-        blob = undefined;
+      if (targetTask?.status !== 'expired' && targetZipUrl) {
+        const safeUrl = resolveResultUrl(targetZipUrl);
+        const anchor = document.createElement('a');
+        anchor.href = safeUrl;
+        anchor.download = safeDownloadName(targetFileName, 'zip');
+        anchor.rel = 'noopener';
+        anchor.click();
+        return;
       }
-      if (!blob && targetZipUrl) {
-        blob = await downloadResultZip(targetZipUrl);
-        try {
-          await saveZip(targetTaskId, targetDataId, blob);
-        } catch {
-        }
-      }
+      const blob = await loadZip(targetTaskId, targetDataId).catch(() => undefined);
       if (selectedTaskId !== targetTaskId || selectedDataId !== targetDataId) return;
       if (!blob) {
-        pushToast('当前文件暂无可下载的 ZIP 压缩包', 'error');
+        pushToast(
+          targetTask?.status === 'expired'
+            ? '服务端已过期且本地无缓存，无法下载 ZIP'
+            : '当前文件暂无可下载的 ZIP 压缩包',
+          'error'
+        );
         return;
       }
       downloadBlob(blob, 'application/zip', safeDownloadName(targetFileName, 'zip'));
@@ -843,10 +880,17 @@
   }
 
   function fileProgressText(item?: BatchFileStatus): string {
-    if (!item?.extract_progress) return '';
-    const { extracted_pages, total_pages } = item.extract_progress;
-    if (!total_pages) return '';
-    return `${extracted_pages} / ${total_pages} 页`;
+    const progress = item?.extract_progress;
+    if (!progress || !progress.total_pages) return '';
+    const base = `${progress.extracted_pages} / ${progress.total_pages} 页`;
+    if (progress.phase === 'packaging') {
+      return `${base} · 正在打包结果`;
+    }
+    if (progress.phase === 'parsing' && progress.current_segment) {
+      const segPages = progress.segment_pages ? `（本段 ${progress.segment_pages} 页）` : '';
+      return `${base} · 第 ${progress.current_segment} 段${segPages}`;
+    }
+    return base;
   }
 
   function onGlobalKey(event: KeyboardEvent): void {
@@ -1016,7 +1060,7 @@
             <span>{health.auth_required ? 'Bearer 鉴权' : '免鉴权'}</span>
             <span>{health.max_batch_files} 文件/批</span>
             <span>{formatSize(health.max_file_bytes)}</span>
-            <span>{health.max_pages} 页</span>
+            <span>{health.max_pages === null ? '不限页数（自动分段）' : `${health.max_pages} 页`}</span>
             <span>保留 {formatDuration(health.task_ttl_sec)}</span>
           </div>
         {:else}
@@ -1059,7 +1103,7 @@
                 <strong>拖入文件，或点击选择</strong>
                 <small>PDF · PNG · JPG · WEBP · BMP · GIF · JP2，单批最多 {maxBatchFiles} 个</small>
                 <p class="drop-hint">
-                  上传后自动解析为 Markdown、布局 JSON 与表格 CSV，并支持下载原始 ZIP 产物。单文件上限 {formatSize(maxFileBytes)}，单文档最多 {maxPages} 页。
+                  上传后自动解析为 Markdown、布局 JSON 与表格 CSV，并支持下载原始 ZIP 产物。单文件上限 {formatSize(maxFileBytes)}；支持上传任意页数 PDF，无需手动拆分，后台会按系统资源自动分段解析。
                 </p>
               </button>
             {:else}
@@ -1075,7 +1119,7 @@
                 </div>
                 <div class="selection-actions">
                   <button class="ghost" onclick={() => fileInput?.click()}><Plus size={15} />继续添加</button>
-                  <button class="primary" disabled={submitting || oversizedPdfFiles.length > 0} onclick={createTask}>
+                  <button class="primary" disabled={submitting} onclick={createTask}>
                     {#if submitting}<LoaderCircle class="spin" size={16} />提交中{:else}开始解析{/if}
                   </button>
                 </div>
@@ -1098,7 +1142,7 @@
                       <input
                         type="number"
                         min="1"
-                        max={maxPages}
+                        max={maxPages ?? undefined}
                         value={options.startPage}
                         oninput={(event) => {
                           const val = Math.max(1, Math.floor(Number((event.currentTarget as HTMLInputElement).value) || 1));
@@ -1123,21 +1167,13 @@
                     </label>
                   </div>
                 {/if}
-                <p class="settings-note">页码从 1 开始（1-based）。单文档整份超过服务端上限（默认 {maxPages} 页）时需先拆分 PDF。</p>
+                <p class="settings-note">页码从 1 开始（1-based）。留空结束页表示解析到末尾；支持上传任意页数 PDF，无需手动拆分，后台会按系统资源自动分段解析。</p>
                 <label class="toggle"><span>公式识别</span><input type="checkbox" bind:checked={options.formula} /><i></i></label>
                 <label class="toggle"><span>表格识别</span><input type="checkbox" bind:checked={options.table} /><i></i></label>
               </div>
             {/if}
           </div>
 
-          {#if oversizedPdfFiles.length}
-            <div class="inline-error" role="alert">
-              <CircleAlert size={15} />
-              <span>
-                {oversizedPdfFiles.map((file) => `${file.name}（${pdfPageCounts[fileKey(file)]} 页）`).join('、')} 超过单文档上限（{maxPages} 页），单文档整份超过服务端上限时需先拆分 PDF 再提交。
-              </span>
-            </div>
-          {/if}
           {#if notices.length}
             <div class="inline-error" role="alert">
               <CircleAlert size={15} />
@@ -1327,6 +1363,8 @@
                   zoom={sourceZoom}
                   onSelectBlock={selectBlock}
                 />
+              {:else if originalPreviewSkippedReason}
+                <div class="source-empty"><FileIcon size={32} /><strong>已跳过超大 PDF 预览</strong><span>{originalPreviewSkippedReason}</span></div>
               {:else}
                 <div class="source-empty"><FileIcon size={32} /><strong>原文件不可用</strong><span>此任务不是在当前浏览器提交，或浏览器存储已清理。</span></div>
               {/if}
@@ -1366,9 +1404,9 @@
                 {/if}
                 <button
                   class="copy"
-                  disabled={zipDownloading || (!selectedFileState?.full_zip_url && !selectedArtifact)}
+                  disabled={zipDownloading || !canDownloadZip}
                   onclick={exportZip}
-                  title="下载 ZIP 原档"
+                  title={selectedTask?.status === 'expired' && !hasCachedZip ? '服务端已过期且本地无缓存' : '下载 ZIP 原档'}
                 >
                   <Archive size={15} />
                   下载 ZIP
@@ -1430,11 +1468,24 @@
                   {/key}
                 {:else if selectedArtifact && resultTab === 'json'}
                   <JsonTree value={expandArtifact(selectedArtifact)} filename={`${selectedArtifactName}.json`} />
+                {:else if selectedArtifactError?.tooLarge}
+                  <div class="result-state">
+                    <Archive size={28} />
+                    <strong>解析已完成，结果体积较大</strong>
+                    <span>{selectedArtifactError.message}</span>
+                    {#if canDownloadZip}
+                      <button class="primary compact" onclick={exportZip}>
+                        <Archive size={15} />下载完整 ZIP
+                      </button>
+                    {:else}
+                      <span>服务端已过期且本地无缓存</span>
+                    {/if}
+                  </div>
                 {:else if selectedArtifactError || resultError}
                   <div class="result-state failed-art">
                     <CircleAlert size={28} />
                     <strong>结果读取失败</strong>
-                    <span>{selectedArtifactError || resultError}</span>
+                    <span>{selectedArtifactError?.message || resultError}</span>
                     {#if selectedFileState?.state === 'done' && selectedFileState?.full_zip_url}
                       <button class="ghost compact" onclick={() => void retrySelectedArtifact()}>
                         <RotateCcw size={14} />重试

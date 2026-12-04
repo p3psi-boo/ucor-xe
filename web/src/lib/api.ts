@@ -1,4 +1,5 @@
 import { loadToken } from './storage';
+import { MAX_PREVIEW_ZIP_BYTES, PreviewTooLargeError } from './zip';
 import type {
   ExtractResultItem,
   HealthStatus,
@@ -194,6 +195,29 @@ export async function uploadFileToUrl(fileUrl: string, file: File): Promise<void
     if (response.status === 409) {
       throw new Error('当前文件正在上传中，请勿并发重复上传');
     }
+    if (response.status === 507) {
+      let detail = '';
+      try {
+        const text = (await response.text()).trim();
+        if (text) {
+          try {
+            const parsed = JSON.parse(text) as { msg?: unknown; message?: unknown; error?: unknown };
+            if (typeof parsed.msg === 'string' && parsed.msg.trim()) {
+              detail = parsed.msg.trim();
+            } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+              detail = parsed.message.trim();
+            } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
+              detail = parsed.error.trim();
+            }
+          } catch {
+            detail = text;
+          }
+        }
+      } catch {
+        detail = '';
+      }
+      throw new Error(detail || '服务端磁盘空间不足，无法接收上传文件');
+    }
     throw new Error(`文件上传失败（HTTP ${response.status}）`);
   }
 }
@@ -212,7 +236,45 @@ export async function downloadResultZip(fullZipUrl: string): Promise<Blob> {
   if (!response.ok) {
     throw new Error(`结果压缩包下载失败（HTTP ${response.status}）`);
   }
-  return response.blob();
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader) {
+    const contentLength = Number(contentLengthHeader);
+    if (Number.isFinite(contentLength) && contentLength > MAX_PREVIEW_ZIP_BYTES) {
+      await response.body?.cancel().catch(() => undefined);
+      throw new PreviewTooLargeError();
+    }
+  }
+  if (!response.body) {
+    const blob = await response.blob();
+    if (blob.size > MAX_PREVIEW_ZIP_BYTES) {
+      throw new PreviewTooLargeError();
+    }
+    return blob;
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      receivedBytes += value.byteLength;
+      if (receivedBytes > MAX_PREVIEW_ZIP_BYTES) {
+        await reader.cancel().catch(() => undefined);
+        throw new PreviewTooLargeError();
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(receivedBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new Blob([merged], { type: 'application/zip' });
 }
 
 export async function getOpenApiDocument(signal?: AbortSignal): Promise<OpenApiDocument> {

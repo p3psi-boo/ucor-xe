@@ -151,6 +151,7 @@ public:
     NumericBackend numeric_backend() const noexcept;
     void set_command_buffer_enabled(bool enabled) noexcept;
     bool command_buffer_enabled() const noexcept;
+    std::uint64_t slot_host_eviction_bytes(std::uint32_t max_tokens) const noexcept;
     std::uint32_t free_kv_blocks() const noexcept;
     std::uint32_t total_kv_blocks() const noexcept;
 

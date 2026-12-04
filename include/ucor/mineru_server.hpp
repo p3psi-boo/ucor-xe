@@ -34,7 +34,6 @@ inline constexpr std::string_view kInvalidToken = "A0202";
 inline constexpr std::string_view kExpiredToken = "A0211";
 inline constexpr std::size_t kMaxBatchFiles = 50;
 inline constexpr std::uint64_t kMaxFileBytes = 200ULL * 1024 * 1024;
-inline constexpr std::uint32_t kMaxPages = 200;
 inline constexpr auto kUploadLifetime = std::chrono::hours{24};
 inline constexpr std::uint32_t kWebhookRetries = 5;
 
@@ -135,6 +134,9 @@ struct Progress {
     std::uint32_t extracted_pages;
     std::uint32_t total_pages;
     std::string start_time;
+    std::optional<std::uint32_t> current_segment;
+    std::optional<std::uint32_t> segment_pages;
+    std::optional<std::string> phase;
 };
 
 struct ResultFields {
@@ -175,6 +177,7 @@ struct ServerConfig {
     std::filesystem::path work_dir = "tasks";
     std::filesystem::path web_dir;
     std::uint32_t retention_seconds = 86400;
+    std::uint64_t max_file_bytes = mineru::kMaxFileBytes;
     bool allow_insecure_no_auth = false;
     bool allow_private_urls = false;
 

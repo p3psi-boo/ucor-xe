@@ -33,6 +33,8 @@ public:
     VisionEncoder(Runtime& runtime, const Model& model);
     ~VisionEncoder();
 
+    std::uint32_t max_token_count(std::uint32_t document_page_count) const;
+    std::uint64_t transient_host_bytes(std::uint32_t document_page_count, bool golden) const;
     std::uint32_t token_count(const PageRgb8& page, std::uint32_t document_page_count) const;
     VisionOutput encode(const PageRgb8& page, std::uint32_t document_page_count, DeviceSpan output,
                         std::span<const Event> wait = {});

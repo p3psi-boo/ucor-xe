@@ -41,6 +41,8 @@ add_library(ucor_xe_core STATIC
     src/drafter.cpp
     src/window_manager.cpp
     src/mineru_server.cpp
+    src/resource_budget.cpp
+    src/result_writer.cpp
 )
 
 target_include_directories(ucor_xe_core PUBLIC include PRIVATE "${MUPDF_INCLUDE_DIR}")

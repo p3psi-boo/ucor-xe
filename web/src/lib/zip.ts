@@ -6,6 +6,14 @@ const LH_SIGNATURE = 0x04034b50;
 const MAX_CORE_ENTRY_BYTES = 32 * 1024 * 1024;
 const MAX_IMAGE_ENTRY_BYTES = 16 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+export const MAX_PREVIEW_ZIP_BYTES = 64 * 1024 * 1024;
+
+export class PreviewTooLargeError extends Error {
+  constructor(message = '解析已完成，结果体积超出浏览器在线预览上限，请直接下载完整 ZIP 查看') {
+    super(message);
+    this.name = 'PreviewTooLargeError';
+  }
+}
 
 interface ZipEntry {
   filename: string;
@@ -147,6 +155,9 @@ export async function unzipFiles(buffer: ArrayBuffer): Promise<Map<string, Uint8
   const entryCount = view.getUint16(eocdOffset + 10, true);
   const cdSize = view.getUint32(eocdOffset + 12, true);
   const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new PreviewTooLargeError('结果归档为 ZIP64 格式，超出浏览器在线预览能力，请直接下载完整 ZIP 查看');
+  }
   const cdEnd = cdOffset + cdSize;
   if (cdEnd > eocdOffset) {
     throw new Error('无效的 ZIP 文件：中央目录范围越界');
@@ -168,6 +179,13 @@ export async function unzipFiles(buffer: ArrayBuffer): Promise<Map<string, Uint8
     const extraLength = view.getUint16(offset + 30, true);
     const commentLength = view.getUint16(offset + 32, true);
     const localHeaderOffset = view.getUint32(offset + 42, true);
+    if (
+      compressedSize === 0xffffffff ||
+      uncompressedSize === 0xffffffff ||
+      localHeaderOffset === 0xffffffff
+    ) {
+      throw new PreviewTooLargeError('结果归档包含 ZIP64 大条目，超出浏览器在线预览能力，请直接下载完整 ZIP 查看');
+    }
     const nameStart = offset + 46;
     offset = nameStart + nameLength + extraLength + commentLength;
     if (offset > cdEnd) {
@@ -200,26 +218,33 @@ export async function unzipFiles(buffer: ArrayBuffer): Promise<Map<string, Uint8
   }
 
   const entries = new Map<string, Uint8Array>();
-  let remainingCoreBytes = MAX_TOTAL_BYTES;
+  let remainingTotalBytes = MAX_TOTAL_BYTES;
   for (const entry of entriesByKind.core) {
     if (entry.uncompressedSize > MAX_CORE_ENTRY_BYTES) {
-      throw new Error(`ZIP 条目声明解压体积超过上限：${entry.filename}`);
+      throw new PreviewTooLargeError(`核心结果文件 ${entry.filename} 体积超出浏览器在线预览上限，请直接下载完整 ZIP 查看`);
     }
-    if (entry.uncompressedSize > remainingCoreBytes) {
-      throw new Error('ZIP 归档总解压体积超过上限');
+    if (entry.uncompressedSize > remainingTotalBytes) {
+      throw new PreviewTooLargeError('解析结果解压体积超出浏览器在线预览上限，请直接下载完整 ZIP 查看');
     }
     entries.set(entry.filename, await extractEntry(entry));
-    remainingCoreBytes -= entry.uncompressedSize;
+    remainingTotalBytes -= entry.uncompressedSize;
   }
 
-  let remainingImageBytes = MAX_TOTAL_BYTES, skippedImages = 0;
+  let skippedImages = 0;
   for (const entry of entriesByKind.image) {
-    if (entry.uncompressedSize > Math.min(remainingImageBytes, MAX_IMAGE_ENTRY_BYTES)) { skippedImages += 1; continue; }
-    try { entries.set(entry.filename, await extractEntry(entry)); }
-    catch { skippedImages += 1; continue; }
-    remainingImageBytes -= entry.uncompressedSize;
+    if (entry.uncompressedSize > Math.min(remainingTotalBytes, MAX_IMAGE_ENTRY_BYTES)) {
+      skippedImages += 1;
+      continue;
+    }
+    try {
+      entries.set(entry.filename, await extractEntry(entry));
+    } catch {
+      skippedImages += 1;
+      continue;
+    }
+    remainingTotalBytes -= entry.uncompressedSize;
   }
-  if (skippedImages > 0) console.warn(`ZIP 已跳过 ${skippedImages} 张超限或损坏的图片`);
+  if (skippedImages > 0) console.warn(`ZIP 已跳过 ${skippedImages} 张超出预览预算或损坏的图片`);
 
   return entries;
 }

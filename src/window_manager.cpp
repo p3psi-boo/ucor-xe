@@ -1,5 +1,7 @@
 #include "ucor/window_manager.hpp"
 
+#include "resource_budget.hpp"
+
 #include "ucor/drafter.hpp"
 #include "ucor/tokenizer.hpp"
 #include "ucor/uocr_loader.hpp"
@@ -8,7 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <condition_variable>
+#include <deque>
 #include <cstdlib>
 #include <exception>
 #include <future>
@@ -32,6 +34,7 @@ constexpr U kSpliceBudget = 1 + 2 * LlmEngine::kLocalTokens + LlmEngine::kBlockS
 constexpr U kSlots = LlmEngine::kPhysicalSlots;
 constexpr U kRowBytes = LlmEngine::kMainKvRowBytes;
 constexpr U kMaxBatchPages = 16;
+constexpr U kRetryTokens = 12288;
 constexpr U kPrefillRows = 768;
 thread_local bool parse_stage_stats = [] {
     const auto* stats = std::getenv("UCOR_XE_STATS");
@@ -61,14 +64,6 @@ struct ParseStats {
                   << " graph_rec=" << graph.records << " graph_rep=" << graph.replays
                   << " graph_fb=" << graph.fallbacks << '\n';
     }
-};
-
-struct RasterPageSource {
-    PageSource serial;
-    PageSource concurrent;
-    U document_page_count;
-
-    PageRgb8 operator()(U index) const { return serial(index); }
 };
 
 U additional_kv_blocks(U tokens, U allocated) {
@@ -145,76 +140,35 @@ struct IndependentPagePrompt {
     }
 };
 
-class PagePrefetch {
+class RasterQueue {
 public:
-    PagePrefetch(U pages, PageSource source)
-        : source_(std::move(source)), pages_(pages), worker_([this](std::stop_token stop) { run(stop); }) {}
+    RasterQueue(const PageSource& source, U first, U end, U concurrency, std::stop_token stop)
+        : source_(source), next_(first), end_(end), concurrency_(concurrency), stop_(stop) {}
 
-    void cancel() noexcept { worker_.request_stop(); }
-
-    PageRgb8 take(U index, std::stop_token stop) {
-        std::unique_lock lock(mutex_);
-        ready_.wait(lock, stop, [&] { return page_.has_value() || error_; });
-        if (stop.stop_requested()) {
-            throw std::runtime_error("OCR cancelled");
+    PageRgb8 take() {
+        if (stop_.stop_requested()) throw std::runtime_error("OCR cancelled");
+        if (concurrency_ == 1) return source_(next_++);
+        while (next_ < end_ && pending_.size() < concurrency_) {
+            pending_.push_back(std::async(std::launch::async, [this, index = next_++] {
+                return source_(index);
+            }));
         }
-        if (error_) {
-            std::rethrow_exception(error_);
-        }
-        auto page = std::move(*page_);
-        page_.reset();
-        if (page.page_index != index) {
-            throw std::invalid_argument("page source returned the wrong page index");
-        }
-        if (index + 1 < pages_) {
-            requested_ = index + 1;
-            ready_.notify_all();
-        }
+        auto page = pending_.front().get();
+        pending_.pop_front();
         return page;
     }
 
 private:
-    void run(std::stop_token stop) {
-        try {
-            while (!stop.stop_requested()) {
-                U index;
-                {
-                    std::unique_lock lock(mutex_);
-                    if (!ready_.wait(lock, stop, [&] { return requested_.has_value(); }) ||
-                        stop.stop_requested()) {
-                        return;
-                    }
-                    index = *requested_;
-                    requested_.reset();
-                }
-                auto value = source_(index);
-                const std::lock_guard lock(mutex_);
-                if (stop.stop_requested()) {
-                    return;
-                }
-                page_.emplace(std::move(value));
-                ready_.notify_all();
-            }
-        } catch (...) {
-            const std::lock_guard lock(mutex_);
-            error_ = std::current_exception();
-            ready_.notify_all();
-        }
-    }
-
-    PageSource source_;
-    U pages_;
-    std::mutex mutex_;
-    std::condition_variable_any ready_;
-    std::optional<U> requested_{0};
-    std::optional<PageRgb8> page_;
-    std::exception_ptr error_;
-    std::jthread worker_;
+    const PageSource& source_;
+    U next_, end_, concurrency_;
+    std::stop_token stop_;
+    std::deque<std::future<PageRgb8>> pending_;
 };
 
 WindowConfig validate(WindowConfig config) {
     if (!config.pages_per_window || config.lookahead_pages > 1 ||
-        !config.max_new_tokens || config.max_new_tokens >= kSlots) {
+        !config.max_new_tokens || config.max_new_tokens >= kSlots ||
+        !config.batch_pages || config.batch_pages > kMaxBatchPages) {
         throw std::invalid_argument("window config requires owned pages, at most one lookahead and a KV token budget");
     }
     return config;
@@ -228,10 +182,6 @@ std::size_t layout_content_size(std::string_view raw);
 
 void enable_parse_stage_stats() {
     parse_stage_stats = true;
-}
-
-PageSource raster_page_source(PageSource serial, PageSource concurrent, U document_page_count) {
-    return RasterPageSource{std::move(serial), std::move(concurrent), document_page_count};
 }
 
 void prefill_independent_page(const Runtime& runtime, LlmEngine& llm, BatchSlotState& slot, const VisionOutput& features,
@@ -252,31 +202,48 @@ struct WindowManager::Impl {
     VisionEncoder vision;
     LlmEngine llm;
     std::vector<I> instruction;
+    std::size_t token_bytes;
     std::uint64_t next_document = 0;
     std::mutex parsing;
 
     Impl(Runtime& rt, const Model& model, const Tokenizer& tok, WindowConfig settings)
         : runtime(rt), tokenizer(tok), config(validate(settings)), v2(model.is_v2()),
-          vision(rt, model), llm(rt, model), instruction(tok.encode("Multi page parsing.")) {
+          vision(rt, model), llm(rt, model), instruction(tok.encode("Multi page parsing.")),
+          token_bytes(tok.max_decoded_token_bytes()) {
         if (v2) {
             llm.set_numeric_backend(config.numeric_backend);
             llm.set_command_buffer_enabled(config.enable_command_buffer);
         }
     }
 
-    void parse_batch(U page_count, const PageSource& source, const PageSink& sink, std::stop_token stop,
-                     ParseStats& stats) {
-        const auto* raster = source.target<RasterPageSource>();
-        const U document_pages = raster ? raster->document_page_count : page_count;
-        const U batch_pages = std::clamp(config.batch_pages, 1U, kMaxBatchPages);
+    engine::EngineLimits batch_limits(U document_pages, bool golden) const {
+        const auto prompt_tokens = vision.max_token_count(document_pages) + instruction.size() +
+                                   IndependentPagePrompt::image_offset;
+        const auto eviction = llm.slot_host_eviction_bytes(prompt_tokens + config.max_new_tokens + Draft{}.ids.size());
+        const auto text_bytes = config.max_new_tokens * token_bytes;
+        const auto page_host = eviction + sizeof(SwappedSlotData) + sizeof(BatchSlotState) +
+                              3 * config.max_new_tokens * sizeof(I) + 2 * text_bytes +
+                              (config.enable_speculative ? Drafter::page_host_bytes(config.max_new_tokens, text_bytes) : 0);
+        const auto retry_host = sizeof(std::uint16_t) * LlmEngine::kVocabSize + sizeof(I) * (kRetryTokens + 2 * 256) +
+                                3 * kRetryTokens * token_bytes;
+        const auto prompt_host = 2 * (2 * sizeof(I) + 2 * sizeof(U)) * prompt_tokens;
+        return {config.batch_pages, false, 0,
+                vision.transient_host_bytes(document_pages, golden) + retry_host + prompt_host,
+                page_host + sizeof(VisionOutput) + sizeof(PageSize) + 2 * sizeof(PageResult)};
+    }
+
+    void parse_batch(U page_count, U document_pages, const PageSource& source, const SegmentPlanner& planner,
+                     const PageSink& sink, std::stop_token stop, ParseStats& stats, bool golden) {
+        const auto limits = batch_limits(document_pages, golden);
         const auto document = ++next_document;
         std::optional<Drafter> drafter;
         if (config.enable_speculative) drafter.emplace(tokenizer).reset_document(kMaxBatchPages);
 
         for (U next_emit = 0; next_emit < page_count && !stop.stop_requested();) {
             const U base = next_emit;
-            const U count = std::min(batch_pages, page_count - base);
-            std::array<std::future<PageRgb8>, kMaxBatchPages> rasterized;
+            const auto plan = planner(base, limits);
+            const U count = plan.segment_pages;
+            std::vector<PageSize> sizes(count);
             std::vector<std::optional<BatchSlotState>> slots;
             slots.reserve(count);
             std::vector<std::optional<PageResult>> completed(count);
@@ -295,7 +262,7 @@ struct WindowManager::Impl {
             };
             const auto emit_completed = [&] {
                 while (next_emit < base + count && completed[next_emit - base] && !stop.stop_requested()) {
-                    sink(std::move(*completed[next_emit - base]));
+                    sink(std::move(*completed[next_emit - base]), sizes[next_emit - base]);
                     ++next_emit;
                 }
             };
@@ -310,21 +277,12 @@ struct WindowManager::Impl {
             };
             try {
                 const auto vision_start = stats.start();
-                if (raster && count > 1) {
-                    for (U i = 0; i < count && !stop.stop_requested(); ++i) {
-                        rasterized[i] = std::async(std::launch::async, [raster, index = base + i] {
-                            return raster->concurrent(index);
-                        });
-                    }
-                }
+                RasterQueue raster(source, base, base + count, plan.raster_concurrency, stop);
                 std::vector<VisionOutput> features;
                 features.reserve(count);
                 for (U i = 0; i < count && !stop.stop_requested(); ++i) {
-                    auto page = rasterized[i].valid() ? rasterized[i].get() :
-                                raster ? raster->concurrent(base + i) : source(base + i);
-                    if (page.page_index != base + i) {
-                        throw std::invalid_argument("page source returned the wrong page index");
-                    }
+                    auto page = raster.take();
+                    sizes[i] = {page.width, page.height};
                     if (stop.stop_requested()) break;
                     const auto bytes = std::size_t{vision.token_count(page, document_pages)} * kRowBytes;
                     const auto output = llm.vision_batch_slot_span(i, bytes);
@@ -438,16 +396,13 @@ struct WindowManager::Impl {
                     if (stop.stop_requested()) break;
                     const U page_id = retry.original.page_index;
                     const auto vision_start = stats.start();
-                    auto page = raster ? raster->concurrent(page_id) : source(page_id);
-                    if (page.page_index != page_id) {
-                        throw std::invalid_argument("page source returned the wrong page index");
-                    }
+                    auto page = RasterQueue(source, page_id, page_id + 1, 1, stop).take();
                     if (stop.stop_requested()) break;
                     const auto image_tokens = vision.token_count(page, document_pages);
                     const auto reserved_tokens = image_tokens + overhead + 64;
                     const auto kv_slots = llm.free_kv_blocks() * LlmEngine::kBlockSize;
                     const U available_kv_slots = kv_slots > reserved_tokens ? kv_slots - reserved_tokens : 0;
-                    const auto retry_budget = std::min(12288U, available_kv_slots);
+                    const auto retry_budget = std::min(kRetryTokens, available_kv_slots);
                     if (!retry_budget || (!retry.original.trimmed_tokens && retry_budget <= config.max_new_tokens)) {
                         completed[page_id - base] = std::move(retry.original);
                         continue;
@@ -509,6 +464,9 @@ struct WindowManager::Impl {
                 return;
             }
             release();
+            if (drafter) drafter->clear_history();
+            if (!stop.stop_requested() && next_emit != base + count)
+                throw std::runtime_error("incomplete OCR segment");
         }
     }
 
@@ -572,7 +530,8 @@ struct WindowManager::Impl {
         }
     }
 
-    void generate(WindowState& window, I token, const PageSink& sink, std::stop_token stop) {
+    void generate(WindowState& window, I token, const PageSink& sink,
+                  std::span<const PageSize> sizes, std::stop_token stop) {
         const bool reuse = window.prompt_ids.front() == Tokenizer::kPageId;
         U page = window.page_base;
         std::vector<I> text;
@@ -582,7 +541,9 @@ struct WindowManager::Impl {
             if (stop.stop_requested()) {
                 throw std::runtime_error("OCR cancelled");
             }
-            sink(PageResult{page++, tokenizer.decode(text), PageStatus::ok, static_cast<U>(text.size())});
+            sink(PageResult{page, tokenizer.decode(text), PageStatus::ok, static_cast<U>(text.size())},
+                 sizes[page - window.page_base]);
+            ++page;
             text.clear();
         };
         for (U step = 0;; ++step) {
@@ -623,8 +584,13 @@ const Runtime& WindowManager::runtime() const noexcept {
     return impl_->runtime;
 }
 
-void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::stop_token stop) {
-    if (!page_count || !source || !sink) {
+const WindowConfig& WindowManager::config() const noexcept {
+    return impl_->config;
+}
+
+void WindowManager::parse(U page_count, U document_pages, PageSource source, const SegmentPlanner& planner,
+                          const PageSink& sink, std::stop_token stop, bool golden) {
+    if (!page_count || !source || !planner || !sink) {
         throw std::invalid_argument("OCR requires pages, a page source and a result sink");
     }
     if (stop.stop_requested()) {
@@ -638,12 +604,10 @@ void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::s
     ParseStats stats;
     if (parse_stage_stats) s.runtime.reset_graph_stats();
     if (s.v2 && !s.config.strict_serial) {
-        s.parse_batch(page_count, source, sink, stop, stats);
+        s.parse_batch(page_count, document_pages, source, planner, sink, stop, stats, golden);
         stats.print(s.runtime);
         return;
     }
-    const auto* raster = source.target<RasterPageSource>();
-    const U document_pages = raster ? raster->document_page_count : page_count;
     const auto fixed = 1 + s.instruction.size() + s.config.max_new_tokens;
     const bool ping_pong = page_count > 1 && fixed + kPagePromptTokens + kSpliceBudget <= kSlots / 2;
     const U capacity = ping_pong ? kSlots / 2 : kSlots;
@@ -653,8 +617,16 @@ void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::s
     }
     const auto document = ++s.next_document;
     const std::uint64_t p0_end = s.runtime.pool(0).byte_size;
-    PagePrefetch prefetch(page_count, std::move(source));
-    const std::stop_callback cancel(stop, [&] { prefetch.cancel(); });
+    const U available_pages = (capacity - overhead) / kPagePromptTokens;
+    const bool can_lookahead = ping_pong && s.config.lookahead_pages;
+    const engine::EngineLimits limits{
+        std::min(available_pages, s.config.pages_per_window), true,
+        can_lookahead ? 2 * engine::kPageRgbBytes : 0,
+        s.vision.transient_host_bytes(document_pages, golden) +
+            std::uint64_t{capacity} * (6 * sizeof(U) + 4 * sizeof(I)) +
+            s.config.max_new_tokens * (2 * sizeof(I) + 3 * s.token_bytes),
+        sizeof(PageSize) + sizeof(VisionOutput)
+    };
     std::array<WindowState, 2> windows;
     std::optional<PageRgb8> lookahead;
     WindowState* previous = nullptr;
@@ -670,14 +642,16 @@ void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::s
             window.page_base = base;
             window.lookahead_page.reset();
 
-            const U available_pages = (capacity - overhead) / kPagePromptTokens;
-            const U owned = std::min({page_count - base, available_pages, s.config.pages_per_window});
+            const auto plan = planner(base, limits);
+            const U owned = plan.segment_pages;
             window.next_page = base + owned;
-            if (ping_pong && s.config.lookahead_pages && window.next_page < page_count && owned < available_pages) {
+            if (can_lookahead && window.next_page < page_count && owned < available_pages) {
                 window.lookahead_page = window.next_page;
             }
 
             const U views = owned + window.lookahead_page.has_value();
+            RasterQueue raster(source, base + lookahead.has_value(), base + views, plan.raster_concurrency, stop);
+            std::vector<PageSize> sizes(owned);
             std::vector<I> prompt;
             prompt.reserve(1 + views * kPagePromptTokens + s.instruction.size());
             prompt.push_back(Tokenizer::kBosId);
@@ -691,8 +665,9 @@ void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::s
                     throw std::runtime_error("OCR cancelled");
                 }
                 const U index = base + i;
-                auto rgb = lookahead ? std::move(*lookahead) : prefetch.take(index, stop);
+                auto rgb = lookahead ? std::move(*lookahead) : raster.take();
                 lookahead.reset();
+                if (i < owned) sizes[i] = {rgb.width, rgb.height};
                 const U count = s.vision.token_count(rgb, document_pages);
                 if (overhead + prompt.size() - 1 + 1 + count > capacity) {
                     throw std::length_error("page image tokens exceed the KV token budget");
@@ -737,7 +712,7 @@ void WindowManager::parse(U page_count, PageSource source, PageSink sink, std::s
                 s.llm.release(*previous);
             }
             const auto decode_start = stats.start();
-            s.generate(window, token, sink, stop);
+            s.generate(window, token, sink, sizes, stop);
             stats.add(stats.decode, decode_start);
             stats.steps += window.output_ids.size();
             stats.tokens += window.output_ids.size();

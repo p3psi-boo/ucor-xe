@@ -479,6 +479,13 @@ std::vector<std::int32_t> Tokenizer::encode(std::string_view utf8) const {
     return result;
 }
 
+std::size_t Tokenizer::max_decoded_token_bytes() const noexcept {
+    std::size_t bytes = 0;
+    for (const auto& entry : impl_->tokens) bytes = std::max(bytes, entry.second.size());
+    for (const auto& entry : impl_->added) bytes = std::max(bytes, entry.second.text.size());
+    return 3 * bytes;
+}
+
 std::string Tokenizer::decode(std::span<const std::int32_t> ids) const {
     std::string text;
     for (const auto id : ids) {

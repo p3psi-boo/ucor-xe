@@ -3,6 +3,9 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
+export const MAX_PREVIEW_PDF_BYTES = 64 * 1024 * 1024;
+export const MAX_PREVIEW_PDF_PAGES = 500;
+
 export { getDocument };
 export type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 

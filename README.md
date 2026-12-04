@@ -160,7 +160,8 @@ ucor-xe parse INPUT --model FILE [-o OUTPUT.md|OUTPUT.zip] [--dump-golden DIR] [
 ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]
 ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
               [--public-base-url URL] [--data-dir DIR] [--web-dir DIR] [--webhook-uid UID] \
-              [--retention-seconds 86400] [--allow-insecure-no-auth] [--allow-private-urls]
+              [--retention-seconds 86400] [--max-file-bytes BYTES] \
+              [--allow-insecure-no-auth] [--allow-private-urls]
 ```
 
 ### 通用与推理选项
@@ -187,6 +188,7 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 | `--web-dir DIR` / `UCOR_XE_WEB_DIR` | `serve` | 指定网页静态文件目录 |
 | `--webhook-uid UID` / `UCOR_XE_WEBHOOK_UID` | `serve` | 回调校验使用的 `webhook_uid` |
 | `--retention-seconds N` | `serve` | 任务与结果保留时长，默认 `86400` 秒 |
+| `--max-file-bytes BYTES` | `serve` | 单文件上传大小上限（字节，默认 `200 MiB`） |
 | `--allow-insecure-no-auth` | `serve` | 允许无 `--token` 监听非回环地址 |
 | `--allow-private-urls` | `serve` | 允许拉取内网/私有地址 URL 的待解析文件 |
 | `UCOR_XE_STATS=1` | 运行时 | 在标准错误输出各阶段耗时（`vision`、`prefill`、`decode`）、步数、推测命中数与图重放统计 |
@@ -221,8 +223,8 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 - **服务约束**：
   - 待处理任务队列上限：`256`（`kMaxPendingTasks`），超出返回错误码 `-60009`。
   - 单次批量上限：`50` 个文件（`kMaxBatchFiles`）。
-  - 单文件大小上限：`200 MiB`（`kMaxFileBytes`）；单任务 JSON 请求体上限：`1 MiB`。
-  - 单文件页数上限：`200` 页（`kMaxPages`）。
+  - 单文件大小上限：默认 `200 MiB`（可通过 `serve --max-file-bytes` 调整）；单任务 JSON 请求体上限：`1 MiB`。
+  - 单文件页数限制：PDF 上传不限制页数，由后台根据系统资源（内存、CPU、磁盘）自动分段解析与流式打包。
 
 ### 核心路由
 
@@ -241,7 +243,7 @@ ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN] \
 
 - `ready`、`status` 表示就绪状态；`device`、`backend`、`model` 标识运行设备、后端与模型。配置 Bearer 令牌时，`auth_required` 为 `true`。
 - `queued_tasks`、`processing_tasks`、`completed_tasks`、`failed_tasks`、`waiting_upload_tasks` 分别统计排队、处理中、已完成、失败与等待上传的任务。计数只包含当前保留的任务。
-- `max_queue_size`、`max_batch_files`、`max_file_bytes`、`max_pages` 分别表示队列、每批文件数、单文件字节数与单文件页数上限。`task_ttl_sec` 为任务保留秒数。
+- `max_queue_size`、`max_batch_files`、`max_file_bytes`、`max_pages` 分别表示队列、每批文件数、单文件字节数与单文件页数上限（`max_pages` 为 `null`，表示不限制页数，由后台根据系统资源自动分段处理）。`task_ttl_sec` 为任务保留秒数。
 
 ### 结果 ZIP 包结构
 

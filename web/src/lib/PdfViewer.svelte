@@ -1,9 +1,9 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import { CircleAlert, LoaderCircle } from '@lucide/svelte';
+  import { CircleAlert, File as FileIcon, LoaderCircle } from '@lucide/svelte';
   import { isRenderableBbox, prefersReducedMotion } from '$lib/bbox';
   import PdfPage from '$lib/PdfPage.svelte';
-  import { getDocument, type PDFDocumentProxy } from '$lib/pdf';
+  import { getDocument, MAX_PREVIEW_PDF_PAGES, type PDFDocumentProxy } from '$lib/pdf';
   import type { ContentListItem } from '$lib/types';
 
   let {
@@ -32,6 +32,7 @@
   let currentPage = 1;
   let metrics = $state<{ width: number; height: number }[]>([]);
   let loadError = $state('');
+  let skippedReason = $state('');
   let loading = $state(true);
   let containerWidth = $state(640);
   let lastJumpSeq: number | undefined;
@@ -75,6 +76,7 @@
     let task: ReturnType<typeof getDocument> | undefined;
     loading = true;
     loadError = '';
+    skippedReason = '';
     pdf = null;
     pageCount = 0;
     metrics = [];
@@ -84,6 +86,11 @@
         const doc = await task.promise;
         if (cancelled) return;
         const count = doc.numPages;
+        if (count > MAX_PREVIEW_PDF_PAGES) {
+          skippedReason = `原 PDF 共 ${count} 页，超过浏览器内嵌预览上限（${MAX_PREVIEW_PDF_PAGES} 页），已跳过预览以保持页面流畅，不影响右侧 OCR 结果查看与下载`;
+          void doc.destroy().catch(() => undefined);
+          return;
+        }
         const nextMetrics: { width: number; height: number }[] = [];
         for (let pageNumber = 1; pageNumber <= count; pageNumber += 1) {
           const page = await doc.getPage(pageNumber);
@@ -195,6 +202,8 @@
 <div class="pdf-viewer" bind:this={root} onscroll={onScroll}>
   {#if loading}
     <div class="source-empty"><LoaderCircle class="spin" size={26} /><strong>正在渲染 PDF</strong></div>
+  {:else if skippedReason}
+    <div class="source-empty"><FileIcon size={26} /><strong>已跳过超大 PDF 预览</strong><span>{skippedReason}</span></div>
   {:else if loadError}
     <div class="source-empty"><CircleAlert size={26} /><strong>无法预览 PDF</strong><span>{loadError}</span></div>
   {:else if pdf}

@@ -349,10 +349,23 @@ Drafter::Drafter(const Tokenizer& tokenizer) : impl_(std::make_unique<Impl>(toke
 
 Drafter::~Drafter() = default;
 
+std::uint64_t Drafter::page_host_bytes(std::uint32_t max_tokens, std::size_t max_text_bytes) noexcept {
+    constexpr auto node_links = 3 * sizeof(void*);
+    constexpr auto index_entry = sizeof(std::pair<const Key, std::vector<Follower>>) + node_links;
+    return sizeof(Page) + node_links +
+           std::uint64_t{max_tokens} * (3 * sizeof(Token) + 2 * (index_entry + 3 * sizeof(Follower))) +
+           max_text_bytes * (sizeof(std::string) + sizeof(Structure::Rows)) + 2 * max_text_bytes;
+}
+
+void Drafter::clear_history() {
+    std::ranges::fill(impl_->slots, std::nullopt);
+    decltype(impl_->pages){}.swap(impl_->pages);
+    decltype(impl_->followers){}.swap(impl_->followers);
+}
+
 void Drafter::reset_document(std::uint32_t max_slots) {
+    clear_history();
     impl_->slots.assign(max_slots, std::nullopt);
-    impl_->pages.clear();
-    impl_->followers.clear();
     impl_->generation = 0;
 }
 

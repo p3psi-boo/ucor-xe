@@ -2,37 +2,36 @@
 #include "ucor/ocl_runtime.hpp"
 #include "ucor/window_manager.hpp"
 
+#include "result_writer.hpp"
+
 #include <curl/curl.h>
 #include <httplib.h>
-#include <mupdf/fitz.h>
 #include <nlohmann/json.hpp>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
-#include <zip.h>
 
 #include <algorithm>
 #include <arpa/inet.h>
-#include <cassert>
 #include <cerrno>
 #include <charconv>
 #include <cctype>
 #include <cstdio>
-#include <cmath>
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
-#include <future>
 #include <iomanip>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
@@ -42,24 +41,14 @@
 
 namespace ucor {
 
-namespace engine {
-PageSource raster_page_source(PageSource serial, PageSource concurrent, std::uint32_t document_page_count);
-}
-
 namespace {
 
 using namespace mineru;
+using namespace engine;
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 constexpr auto max_json_bytes = 1U << 20;
-
-struct Failure : std::runtime_error {
-    ErrorCode code;
-
-    Failure(ErrorCode code, std::string message)
-        : std::runtime_error(std::move(message)), code(code) {}
-};
 
 std::string hex(std::span<const unsigned char> bytes) {
     std::string result;
@@ -77,10 +66,6 @@ std::string random_id() {
         throw Failure(ErrorCode::internal_error, "could not generate ID");
     }
     return hex(bytes);
-}
-
-std::string dump(const Json& json) {
-    return json.dump(-1, ' ', false, Json::error_handler_t::replace);
 }
 
 void answer(httplib::Response& response, const Json& body, int status = 200) {
@@ -170,78 +155,6 @@ void serve_static(int root, const httplib::Request& request, httplib::Response& 
             }
             return true;
         });
-}
-
-std::string_view trim_view(std::string_view text) {
-    const auto first = text.find_first_not_of(" \t\r\n");
-    return first == text.npos ? std::string_view{} :
-        text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
-}
-
-std::string trim(std::string_view text) {
-    return std::string(trim_view(text));
-}
-
-std::string lowercase(std::string text) {
-    for (auto& ch : text) {
-        if (ch >= 'A' && ch <= 'Z') {
-            ch = static_cast<char>(ch + ('a' - 'A'));
-        }
-    }
-    return text;
-}
-
-int number(std::string_view text) {
-    int value = 0;
-    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (error != std::errc{} || end != text.data() + text.size() || value == 0) {
-        throw Failure(ErrorCode::invalid_argument, "invalid page_ranges");
-    }
-    return value;
-}
-
-using Ranges = std::vector<std::array<int, 2>>;
-
-Ranges page_ranges(std::string_view text) {
-    Ranges ranges;
-    if (text.empty() || text.size() > 4096) {
-        throw Failure(ErrorCode::invalid_argument, "invalid page_ranges");
-    }
-    for (;;) {
-        const auto comma = text.find(',');
-        const auto part = trim(text.substr(0, comma));
-        const auto dash = part.find('-', 1);
-        const auto first = number(std::string_view(part).substr(0, dash));
-        const auto last = dash == part.npos ? first :
-            number(std::string_view(part).substr(dash + 1));
-        if ((first < 0) == (last < 0) && first > last) {
-            throw Failure(ErrorCode::invalid_argument, "invalid page_ranges");
-        }
-        ranges.push_back({first, last});
-        if (comma == text.npos) {
-            return ranges;
-        }
-        text.remove_prefix(comma + 1);
-    }
-}
-
-std::vector<std::uint32_t> selected_pages(const Ranges& ranges, std::uint32_t count) {
-    std::set<std::uint32_t> selected;
-    const auto resolve = [count](int page) -> std::int64_t {
-        return page < 0 ? static_cast<std::int64_t>(count) + page + 1 : page;
-    };
-    const Ranges all = ranges.empty() ? Ranges{{1, static_cast<int>(count)}} : Ranges{};
-    for (const auto& [first, last] : ranges.empty() ? all : ranges) {
-        const auto begin = resolve(first);
-        const auto end = resolve(last);
-        if (begin < 1 || end > count || begin > end) {
-            throw Failure(ErrorCode::invalid_argument, "page_ranges outside document");
-        }
-        for (auto page = begin; page <= end; ++page) {
-            selected.insert(static_cast<std::uint32_t>(page - 1));
-        }
-    }
-    return {selected.begin(), selected.end()};
 }
 
 std::string name_only(std::string_view value) {
@@ -348,815 +261,6 @@ Input parse_input(const Json& json, bool upload) {
     return input;
 }
 
-const char* document_type(const fs::path& path) {
-    std::error_code error;
-    const auto size = fs::file_size(path, error);
-    if (error) {
-        throw Failure(ErrorCode::read_failed, "could not read input file");
-    }
-    if (size == 0) {
-        throw Failure(ErrorCode::empty_file, "empty input file");
-    }
-    if (size > kMaxFileBytes) {
-        throw Failure(ErrorCode::file_too_large, "input exceeds 200 MiB");
-    }
-    std::array<char, 1024> bytes{};
-    std::ifstream input(path, std::ios::binary);
-    if (!input) {
-        throw Failure(ErrorCode::read_failed, "could not read input file");
-    }
-    input.read(bytes.data(), bytes.size());
-    const std::string_view sample(bytes.data(), static_cast<std::size_t>(input.gcount()));
-    if (sample.starts_with("\x89PNG\r\n\x1a\n")) return "image/png";
-    if (sample.starts_with("\xff\xd8\xff")) return "image/jpeg";
-    if (sample.starts_with(std::string_view("\x00\x00\x00\x0c\x6a\x50\x20\x20\x0d\x0a\x87\x0a", 12)) ||
-        sample.starts_with("\xff\x4f\xff\x51")) return "image/jp2";
-    if (sample.starts_with("GIF87a") || sample.starts_with("GIF89a")) return "image/gif";
-    if (sample.starts_with("BM")) return "image/bmp";
-    if (sample.starts_with("RIFF") && sample.size() >= 12 && sample.substr(8, 4) == "WEBP") {
-        return "image/webp";
-    }
-    if (sample.find("%PDF-") != sample.npos) return "application/pdf";
-    throw Failure(ErrorCode::invalid_format, "input must be a PDF or a supported image");
-}
-
-struct RasterDocument {
-    std::array<std::mutex, FZ_LOCK_MAX> mutexes;
-    fz_locks_context locks{
-        &mutexes,
-        [](void* user, int lock) { (*static_cast<decltype(&mutexes)>(user))[lock].lock(); },
-        [](void* user, int lock) { (*static_cast<decltype(&mutexes)>(user))[lock].unlock(); }
-    };
-    std::unique_ptr<fz_context, decltype(&fz_drop_context)> context{
-        fz_new_context(nullptr, &locks, 128 << 20), fz_drop_context
-    };
-    std::mutex clone_mutex;
-    std::string filename;
-    const char* mime = nullptr;
-    int fd = -1;
-    std::uint32_t page_count = 0;
-
-    ~RasterDocument() {
-        if (fd >= 0) close(fd);
-    }
-
-    auto open(fz_context* ctx, ErrorCode error) const {
-        fz_stream* stream = nullptr;
-        fz_document* doc = nullptr;
-        fz_var(stream);
-        fz_var(doc);
-        fz_try(ctx) {
-            stream = fz_open_file(ctx, filename.c_str());
-            doc = fz_open_document_with_stream(ctx, mime, stream);
-            if (fz_needs_password(ctx, doc)) {
-                fz_throw(ctx, FZ_ERROR_GENERIC, "password-protected PDF is not supported");
-            }
-        }
-        fz_always(ctx) {
-            fz_drop_stream(ctx, stream);
-        }
-        fz_catch(ctx) {
-            fz_drop_document(ctx, doc);
-            throw Failure(error, fz_caught_message(ctx));
-        }
-        const auto drop = [ctx](fz_document* doc) { fz_drop_document(ctx, doc); };
-        return std::unique_ptr<fz_document, decltype(drop)>(doc, drop);
-    }
-
-    auto render_pixmap(fz_context* ctx, std::uint32_t index, std::stop_token stop) const {
-        if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-        const auto document = open(ctx, ErrorCode::input_conversion_failed);
-        fz_page* page = nullptr;
-        fz_pixmap* raw = nullptr;
-        fz_device* device = nullptr;
-        fz_cookie cookie{};
-        const std::stop_callback cancel(stop, [&] { cookie.abort = 1; });
-        fz_var(ctx);
-        fz_var(page);
-        fz_var(raw);
-        fz_var(device);
-        fz_try(ctx) {
-            page = fz_load_page(ctx, document.get(), static_cast<int>(index));
-            const auto bounds = fz_bound_page(ctx, page);
-            const auto width = bounds.x1 - bounds.x0;
-            const auto height = bounds.y1 - bounds.y0;
-            if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
-                fz_throw(ctx, FZ_ERROR_GENERIC, "invalid page dimensions");
-            }
-            const auto scale = std::min(2.0f, 2048.0f / std::max(width, height));
-            const auto transform = fz_scale(scale, scale);
-            const auto bbox = fz_round_rect(fz_transform_rect(bounds, transform));
-            raw = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bbox, nullptr, 0);
-            fz_clear_pixmap_with_value(ctx, raw, 255);
-            device = fz_new_draw_device(ctx, transform, raw);
-            fz_run_page(ctx, page, device, fz_identity, &cookie);
-            fz_close_device(ctx, device);
-        }
-        fz_always(ctx) {
-            fz_drop_device(ctx, device);
-            fz_drop_page(ctx, page);
-        }
-        fz_catch(ctx) {
-            fz_drop_pixmap(ctx, raw);
-            if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-            throw Failure(ErrorCode::input_conversion_failed, fz_caught_message(ctx));
-        }
-        const auto drop = [ctx](fz_pixmap* pixmap) { fz_drop_pixmap(ctx, pixmap); };
-        std::unique_ptr<fz_pixmap, decltype(drop)> pixmap(raw, drop);
-        if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-        return pixmap;
-    }
-
-    PageRgb8 render(std::uint32_t index, std::stop_token stop) {
-        const std::unique_ptr<fz_context, decltype(&fz_drop_context)> clone([&] {
-            std::lock_guard lock(clone_mutex);
-            return fz_clone_context(context.get());
-        }(), fz_drop_context);
-        if (!clone) throw Failure(ErrorCode::input_conversion_failed, "could not clone rasterizer context");
-        auto* ctx = clone.get();
-        const auto pixmap = render_pixmap(ctx, index, stop);
-        auto* raw = pixmap.get();
-        PageRgb8 rgb{index, static_cast<std::uint32_t>(fz_pixmap_width(ctx, raw)),
-                    static_cast<std::uint32_t>(fz_pixmap_height(ctx, raw)), 0, {}};
-        rgb.row_bytes = rgb.width * 3;
-        rgb.pixels.resize(static_cast<std::size_t>(rgb.height) * rgb.row_bytes);
-        const auto* samples = fz_pixmap_samples(ctx, raw);
-        const auto stride = fz_pixmap_stride(ctx, raw);
-        for (std::uint32_t row = 0; row < rgb.height; ++row) {
-            std::memcpy(rgb.pixels.data() + static_cast<std::size_t>(row) * rgb.row_bytes,
-                        samples + static_cast<std::size_t>(row) * stride, rgb.row_bytes);
-        }
-        return rgb;
-    }
-};
-
-void write(const fs::path& path, std::string_view contents) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
-    output.close();
-    if (!output) {
-        throw Failure(ErrorCode::export_conversion_failed, "could not write output");
-    }
-}
-
-struct ParsedPage {
-    PageResult result;
-    std::array<std::uint32_t, 2> size;
-};
-
-std::vector<ParsedPage> parse_pages(WindowManager& windows, RasterDocument& document,
-                                    const std::vector<std::uint32_t>& selected, std::stop_token stop,
-                                    const std::function<void(std::uint32_t)>& progress,
-                                    const fs::path& golden = {}) {
-    std::vector<std::array<std::uint32_t, 2>> sizes(selected.size());
-    std::vector<ParsedPage> pages;
-    std::stop_source raster_stop;
-    std::array<std::future<PageRgb8>, 15> raster;
-    const std::stop_callback cancel(stop, [&] { raster_stop.request_stop(); });
-    const auto prepare = [&](PageRgb8 rgb, std::uint32_t index) {
-        rgb.page_index = index;
-        sizes.at(index) = {rgb.width, rgb.height};
-        if (!golden.empty()) {
-            const auto prefix = "P6\n" + std::to_string(rgb.width) + " " +
-                std::to_string(rgb.height) + "\n255\n";
-            write(golden / ("page_" + std::to_string(selected[index]) + ".ppm"),
-                  prefix + std::string(reinterpret_cast<const char*>(rgb.pixels.data()), rgb.pixels.size()));
-        }
-        return rgb;
-    };
-    const auto render = [&](std::uint32_t index) {
-        return prepare(document.render(selected[index], raster_stop.get_token()), index);
-    };
-    const auto fetch = [&](std::uint32_t index) {
-        if (selected.size() == 1) return render(index);
-        const auto slot = index % raster.size();
-        if (slot == 0) {
-            for (std::size_t i = 0; i < raster.size() && index + i < selected.size(); ++i) {
-                raster[i] = std::async(std::launch::async, [&document, page = selected[index + i],
-                                      token = raster_stop.get_token()] { return document.render(page, token); });
-            }
-        }
-        return prepare(raster[slot].get(), index);
-    };
-    try {
-        windows.parse(static_cast<std::uint32_t>(selected.size()),
-                      engine::raster_page_source(fetch, render, document.page_count), [&](PageResult page) {
-            const auto size = sizes.at(page.page_index);
-            page.page_index = selected.at(page.page_index);
-            pages.push_back({std::move(page), size});
-            if (progress) {
-                progress(static_cast<std::uint32_t>(pages.size()));
-            }
-        }, stop);
-    } catch (...) {
-        raster_stop.request_stop();
-        throw;
-    }
-    raster_stop.request_stop();
-    if (stop.stop_requested() || pages.size() != selected.size()) {
-        throw Failure(ErrorCode::parse_failed, stop.stop_requested() ? "parsing stopped" : "incomplete document parse");
-    }
-    return pages;
-}
-
-struct Block {
-    Json fields;
-    std::string markdown;
-};
-
-std::string table_text(std::string_view html) {
-    std::string text;
-    while (!html.empty()) {
-        const auto tag = html.find('<');
-        text += html.substr(0, tag);
-        if (tag == html.npos) break;
-        html.remove_prefix(tag + 1);
-        const auto end = html.find('>');
-        if (end == html.npos) break;
-        const auto name = lowercase(trim(html.substr(0, end)));
-        if (name == "/tr") text += '\n';
-        if (name == "/td" || name == "/th") text += '\t';
-        html.remove_prefix(end + 1);
-    }
-    return trim(text);
-}
-
-void unmark_inline_math(std::string& text) {
-    std::size_t opening = text.npos;
-    std::size_t backticks = 0;
-    for (std::size_t index = 0; index < text.size(); ++index) {
-        const auto ch = text[index];
-        if (ch == '\\') {
-            if (index + 1 < text.size()) ++index;
-            continue;
-        }
-        if (ch == '`') {
-            std::size_t count = 1;
-            while (index + count < text.size() && text[index + count] == '`') ++count;
-            if (backticks == count) backticks = 0;
-            else if (backticks == 0) backticks = count;
-            opening = text.npos;
-            index += count - 1;
-        } else if (ch == '\n') {
-            opening = text.npos;
-        } else if (ch == '$' && backticks == 0) {
-            if (index + 1 < text.size() && text[index + 1] == '$') {
-                opening = text.npos;
-                ++index;
-                continue;
-            }
-            if (opening != text.npos && index > opening + 1 &&
-                !std::isspace(static_cast<unsigned char>(text[index - 1])) &&
-                (index + 1 == text.size() || !std::isdigit(static_cast<unsigned char>(text[index + 1])))) {
-                text.erase(index, 1);
-                text.erase(opening, 1);
-                index -= 2;
-                opening = text.npos;
-            } else if (index + 1 < text.size() && !std::isspace(static_cast<unsigned char>(text[index + 1]))) {
-                opening = index;
-            }
-        }
-    }
-}
-
-Block text_block(std::string value, const ParseOptions& options, std::size_t level = 0) {
-    if (!options.enable_formula && !value.starts_with("```") && !value.starts_with("~~~")) unmark_inline_math(value);
-    Json fields{{"type", "text"}, {"text", value}};
-    if (level > 0) {
-        fields["text_level"] = level;
-        value = std::string(level, '#') + " " + value;
-    }
-    return {std::move(fields), std::move(value)};
-}
-
-Block table_block(std::string html, const ParseOptions& options) {
-    if (!options.enable_table) return text_block(table_text(html), options);
-    return {{{"type", "table"}, {"img_path", ""}, {"table_caption", Json::array()},
-             {"table_footnote", Json::array()}, {"table_body", html}}, std::move(html)};
-}
-
-Block equation_block(std::string formula, const ParseOptions& options) {
-    const std::string_view delimiter = formula.starts_with("$$") ? "$$" : "$";
-    const bool marked = formula.size() >= delimiter.size() * 2 && formula.starts_with(delimiter) &&
-                        formula.ends_with(delimiter);
-    if (!options.enable_formula && options.model_version != "vlm") {
-        if (marked) formula = trim(std::string_view(formula).substr(delimiter.size(), formula.size() - 2 * delimiter.size()));
-        return text_block(std::move(formula), options);
-    }
-    if (!marked) formula = "$$\n" + formula + "\n$$";
-    return {{{"type", "equation"}, {"img_path", ""}, {"text", formula}, {"text_format", "latex"}},
-            std::move(formula)};
-}
-
-std::vector<Block> markdown_blocks(std::string_view markdown, const ParseOptions& options) {
-    std::vector<Block> blocks;
-    const auto text = [&](std::string value, std::size_t level = 0) {
-        if (!value.empty()) blocks.push_back(text_block(std::move(value), options, level));
-    };
-    const auto lower = lowercase(std::string(markdown));
-    std::string paragraph;
-    std::string fence;
-    const auto flush = [&] {
-        text(trim(paragraph));
-        paragraph.clear();
-    };
-    std::size_t pos = 0;
-    while (pos < markdown.size()) {
-        const auto newline = markdown.find('\n', pos);
-        const auto line = trim(markdown.substr(pos, newline == markdown.npos ? newline : newline - pos));
-        const auto end = newline == markdown.npos ? markdown.size() : newline + 1;
-        if (!fence.empty()) {
-            paragraph += markdown.substr(pos, end - pos);
-            pos = end;
-            if (line.starts_with(fence)) {
-                fence.clear();
-                flush();
-            }
-            continue;
-        }
-        if (line.starts_with("```") || line.starts_with("~~~")) {
-            flush();
-            fence = line.substr(0, line.find_first_not_of(line.front()));
-            paragraph += markdown.substr(pos, end - pos);
-            pos = end;
-            continue;
-        }
-        const auto lead = markdown.find_first_not_of(" \t\r", pos);
-        if (line.starts_with("$$")) {
-            const auto close = markdown.find("$$", lead + 2);
-            if (close != markdown.npos) {
-                flush();
-                auto block = equation_block(std::string(markdown.substr(lead, close + 2 - lead)), options);
-                if (!block.markdown.empty()) blocks.push_back(std::move(block));
-                pos = close + 2;
-                continue;
-            }
-        }
-        const auto table = lower.find("<table", pos);
-        if (table < end && table + 6 < lower.size() &&
-            (lower[table + 6] == '>' || std::isspace(static_cast<unsigned char>(lower[table + 6])))) {
-            const auto close = lower.find("</table>", table + 6);
-            if (close != lower.npos) {
-                paragraph += markdown.substr(pos, table - pos);
-                flush();
-                auto block = table_block(std::string(markdown.substr(table, close + 8 - table)), options);
-                if (!block.markdown.empty()) blocks.push_back(std::move(block));
-                pos = close + 8;
-                continue;
-            }
-        }
-        const auto level = line.find_first_not_of('#');
-        if (level > 0 && level <= 6 && level < line.size() && line[level] == ' ') {
-            flush();
-            text(trim(std::string_view(line).substr(level)), level);
-        } else if (line.empty()) {
-            flush();
-        } else {
-            paragraph += markdown.substr(pos, end - pos);
-        }
-        pos = end;
-    }
-    flush();
-    return blocks;
-}
-
-using ModelBox = std::array<double, 4>;
-
-constexpr double native_coord_max = 1000.0;
-constexpr double legacy_coord_max = 999.0;
-
-std::vector<ModelBox> model_boxes(std::string_view coords, double coord_max) {
-    coords = trim_view(coords);
-    if (coords.size() < 2 || !coords.starts_with('[') || !coords.ends_with(']')) return {};
-    coords = trim_view(coords.substr(1, coords.size() - 2));
-    std::vector<ModelBox> boxes;
-    const auto add_box = [&](std::string_view values) {
-        ModelBox box;
-        for (std::size_t i = 0; i < box.size(); ++i) {
-            auto comma = values.find(',');
-            std::size_t separator = 1;
-            if (const auto fullwidth = values.find("，"); fullwidth < comma) {
-                comma = fullwidth;
-                separator = std::string_view("，").size();
-            }
-            if ((comma == values.npos) != (i + 1 == box.size())) return false;
-            auto value = trim_view(values.substr(0, comma));
-            if (value.starts_with('+')) {
-                value.remove_prefix(1);
-                if (value.starts_with('-')) return false;
-            }
-            if (value.empty()) return false;
-            const auto end = value.data() + value.size();
-            const auto [ptr, ec] = std::from_chars(value.data(), end, box[i]);
-            if (ec != std::errc{} || ptr != end || !std::isfinite(box[i])) return false;
-            box[i] = std::clamp(box[i], 0.0, coord_max) * (native_coord_max / coord_max);
-            if (comma != values.npos) values.remove_prefix(comma + separator);
-        }
-        if (box[2] > box[0] && box[3] > box[1]) boxes.push_back(box);
-        return true;
-    };
-    if (!coords.starts_with('[')) {
-        add_box(coords);
-        return boxes;
-    }
-    while (coords.starts_with('[')) {
-        const auto end = coords.find(']');
-        if (end == coords.npos || !add_box(coords.substr(1, end - 1))) return {};
-        coords = trim_view(coords.substr(end + 1));
-        if (coords.empty()) return boxes;
-        if (coords.starts_with(',')) coords.remove_prefix(1);
-        else if (coords.starts_with("，")) coords.remove_prefix(std::string_view("，").size());
-        else break;
-        coords = trim_view(coords);
-    }
-    return {};
-}
-
-struct LayoutTag {
-    std::string_view category;
-    std::vector<ModelBox> boxes;
-    std::string_view body;
-    int level = 0;
-};
-
-std::optional<LayoutTag> native_layout(std::string_view text, bool child) {
-    static const std::regex level_marker(R"(^<\s*LEVEL\s*([0-9]+)\s*>)");
-    static const std::regex fork_marker(R"(^<\s*FORK\s*>)");
-    constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
-    auto tail = trim_view(text);
-    LayoutTag tag;
-    if (!tail.empty() && letters.find(tail.front()) != letters.npos) {
-        const auto end = tail.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789");
-        tag.category = tail.substr(0, end);
-        tail = end == tail.npos ? std::string_view{} : trim_view(tail.substr(end));
-    }
-    const auto read_level = [&] {
-        std::match_results<std::string_view::const_iterator> match;
-        if (tail.empty() || !std::regex_search(tail.begin(), tail.end(), match, level_marker)) return false;
-        int level = 0;
-        const auto [ptr, ec] = std::from_chars(match[1].first, match[1].second, level);
-        if (ec == std::errc{} && ptr == match[1].second && level >= 1 && level <= 6) tag.level = level;
-        tail = trim_view(tail.substr(match.length()));
-        return true;
-    };
-    const bool has_level = read_level();
-    const bool has_coords = tail.starts_with('[');
-    if (has_coords) {
-        std::size_t depth = 0;
-        auto end = tail.npos;
-        for (std::size_t i = 0; i < tail.size(); ++i) {
-            if (tail[i] == '<') break;
-            if (tail[i] == '[') ++depth;
-            if (tail[i] == ']' && --depth == 0) {
-                end = i;
-                break;
-            }
-        }
-        if (end != tail.npos) {
-            tag.boxes = model_boxes(tail.substr(0, end + 1), native_coord_max);
-            tail = trim_view(tail.substr(end + 1));
-        } else {
-            const auto marker = tail.find('<');
-            tail = marker == tail.npos ? std::string_view{} : tail.substr(marker);
-        }
-    }
-    if (!has_level) read_level();
-    std::match_results<std::string_view::const_iterator> fork;
-    if (!tail.empty() && std::regex_search(tail.begin(), tail.end(), fork, fork_marker)) {
-        tail.remove_prefix(fork.length());
-        if (child && !has_coords && tag.category.empty()) return std::nullopt;
-    } else if (child && !has_coords) {
-        return std::nullopt;
-    }
-    tag.body = tail;
-    return tag;
-}
-
-std::vector<LayoutTag> layout_tags(std::string_view text) {
-    if (text.empty()) return {};
-    constexpr std::string_view ref_open = "<|ref|>", ref_close = "<|/ref|>";
-    constexpr std::string_view det_open = "<|det|>", det_close = "<|/det|>";
-    static const std::regex opening(R"(<\s*(BLOCK|CHILD)\s*>|<\|(?:ref|det)\|>)");
-    using Iterator = std::regex_iterator<std::string_view::const_iterator>;
-    auto marker = Iterator(text.begin(), text.end(), opening);
-    const Iterator end;
-    const auto is_child = [](const Iterator& item) {
-        return (*item)[1].matched && *(*item)[1].first == 'C';
-    };
-    const auto skip_connections = [&](Iterator& item) {
-        while (item != end && is_child(item) &&
-               !native_layout(text.substr(item->position() + item->length()), true)) {
-            ++item;
-        }
-    };
-    skip_connections(marker);
-    const auto start = [&] { return marker == end ? text.size() : static_cast<std::size_t>(marker->position()); };
-    if (marker == end) return {};
-    std::vector<LayoutTag> tags{{{}, {}, text.substr(0, start())}};
-    while (marker != end) {
-        const auto pos = start();
-        const auto open = text.substr(pos, marker->length());
-        const bool native = (*marker)[1].matched;
-        const bool child = is_child(marker);
-        ++marker;
-        skip_connections(marker);
-        auto remaining = text.substr(pos + open.size(), start() - pos - open.size());
-        if (native) {
-            if (auto tag = native_layout(remaining, child)) {
-                if (child && tag->category.empty()) {
-                    tag->category = tags.back().category;
-                    if (!tag->level) tag->level = tags.back().level;
-                }
-                tags.push_back(std::move(*tag));
-            }
-            continue;
-        }
-        LayoutTag tag;
-        const auto close = open == ref_open ? ref_close : det_close;
-        const auto closing = remaining.find(close);
-        if (closing == remaining.npos) continue;
-        const auto payload = trim_view(remaining.substr(0, closing));
-        remaining.remove_prefix(closing + close.size());
-        if (open == ref_open) {
-            tag.category = payload;
-            if (text.substr(start()).starts_with(det_open) && trim_view(remaining).empty()) {
-                auto next = std::next(marker);
-                skip_connections(next);
-                const auto paired_end = next == end ? text.size() : static_cast<std::size_t>(next->position());
-                const auto coords_and_body = text.substr(start() + det_open.size(), paired_end - start() - det_open.size());
-                const auto det_end = coords_and_body.find(det_close);
-                if (det_end != coords_and_body.npos) {
-                    tag.boxes = model_boxes(coords_and_body.substr(0, det_end), legacy_coord_max);
-                    if (!tag.boxes.empty()) {
-                        marker = next;
-                        remaining = coords_and_body.substr(det_end + det_close.size());
-                    }
-                }
-            }
-        } else {
-            const auto coords = payload.find('[');
-            tag.category = trim_view(payload.substr(0, coords));
-            if (coords != payload.npos) tag.boxes = model_boxes(payload.substr(coords), legacy_coord_max);
-        }
-        tag.body = remaining;
-        tags.push_back(std::move(tag));
-    }
-    return tags;
-}
-
-std::string clean_layout_text(std::string_view raw) {
-    static const std::regex controls(
-        R"(<\s*/?\s*(?:(?:BLOCK|FORK|CHILD|MERGE|image)\s*|(?:PAGE|LEVEL)\s*[0-9]*\s*)>|<\|/?(?:ref|det|grounding|EOT)\|>)");
-    auto text = std::regex_replace(std::string(raw), controls, "");
-    constexpr std::array<std::pair<std::string_view, std::string_view>, 2> replacements{{
-        {"\\coloneqq", ":="}, {"\\eqqcolon", "=:"}
-    }};
-    for (const auto& [from, to] : replacements) {
-        for (std::size_t pos = 0; (pos = text.find(from, pos)) != text.npos; pos += to.size()) {
-            text.replace(pos, from.size(), to);
-        }
-    }
-    return text;
-}
-
-std::string layout_category(std::string_view category) {
-    auto kind = lowercase(std::string(category));
-    if (kind.starts_with("cross_")) kind.erase(0, 6);
-    if (kind.starts_with("append_")) kind.erase(0, 7);
-    return kind;
-}
-
-bool image_layout(std::string_view category) {
-    return category == "image" || category == "figure" || category == "chart" ||
-           category == "picture" || category == "img" || category == "seal";
-}
-
-bool discarded_layout(std::string_view category) {
-    return category == "header" || category == "footer" || category == "page_number";
-}
-
-std::array<int, 4> mineru_bbox(const ModelBox& box) {
-    std::array<int, 4> bbox;
-    for (std::size_t i = 0; i < box.size(); ++i) {
-        bbox[i] = std::clamp(static_cast<int>(i < 2 ? std::floor(box[i]) : std::ceil(box[i])), 0, 1000);
-    }
-    assert(bbox[2] > bbox[0] && bbox[3] > bbox[1]);
-    return bbox;
-}
-
-int title_level(std::string& text, int explicit_level) {
-    const auto marks = text.find_first_not_of('#');
-    if (marks != 0) {
-        text = marks == text.npos ? std::string{} : trim(std::string_view(text).substr(marks));
-        return explicit_level ? explicit_level : std::min<std::size_t>(marks, 6);
-    }
-    if (explicit_level) return explicit_level;
-    constexpr std::string_view digits = "0123456789";
-    auto end = text.find_first_not_of(digits);
-    int level = 1;
-    while (level < 3 && end != 0 && end < text.size() && text[end] == '.' &&
-           end + 1 < text.size() && digits.find(text[end + 1]) != digits.npos) {
-        ++level;
-        end = text.find_first_not_of(digits, end + 1);
-    }
-    return level;
-}
-
-void crop_png(fz_context* ctx, fz_pixmap* page, const ModelBox& box, const fs::path& path) {
-    const int width = fz_pixmap_width(ctx, page), height = fz_pixmap_height(ctx, page);
-    const fz_irect bounds{
-        std::clamp(static_cast<int>(std::floor(box[0] * width / native_coord_max)), 0, width),
-        std::clamp(static_cast<int>(std::floor(box[1] * height / native_coord_max)), 0, height),
-        std::clamp(static_cast<int>(std::ceil(box[2] * width / native_coord_max)), 0, width),
-        std::clamp(static_cast<int>(std::ceil(box[3] * height / native_coord_max)), 0, height)
-    };
-    fz_pixmap* crop = nullptr;
-    fz_var(crop);
-    fz_try(ctx) {
-        crop = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bounds, nullptr, 0);
-        const auto* src = fz_pixmap_samples(ctx, page);
-        auto* dst = fz_pixmap_samples(ctx, crop);
-        const auto src_stride = fz_pixmap_stride(ctx, page);
-        const auto dst_stride = fz_pixmap_stride(ctx, crop);
-        for (int y = bounds.y0; y < bounds.y1; ++y) {
-            std::memcpy(dst + (y - bounds.y0) * dst_stride, src + y * src_stride + bounds.x0 * 3,
-                        (bounds.x1 - bounds.x0) * 3);
-        }
-        fz_save_pixmap_as_png(ctx, crop, path.c_str());
-    }
-    fz_always(ctx) {
-        fz_drop_pixmap(ctx, crop);
-    }
-    fz_catch(ctx) {
-        throw Failure(ErrorCode::export_conversion_failed, fz_caught_message(ctx));
-    }
-}
-
-void write_result(const fs::path& path, std::string_view input_name, const std::vector<ParsedPage>& pages,
-                  const ParseOptions& options, const RasterDocument& document, std::stop_token stop) {
-    const bool zipped = path.extension() == ".zip";
-    std::string markdown;
-    Json content = Json::array();
-    Json layout = Json::array();
-    Json model = Json::array();
-    auto* ctx = document.context.get();
-    fs::path crop_dir;
-    std::unique_ptr<fs::path, decltype([](fs::path* dir) {
-        std::error_code ec;
-        fs::remove_all(*dir, ec);
-    })> crop_cleanup;
-    std::vector<std::pair<std::string, fs::path>> images;
-    for (const auto& parsed : pages) {
-        const auto& page = parsed.result;
-        Json blocks = Json::array();
-        Json discarded = Json::array();
-        const auto tags = layout_tags(page.markdown);
-        const auto append = [&](Block block) {
-            if (!block.markdown.empty()) markdown += block.markdown + "\n\n";
-            if (!zipped) return;
-            auto& fields = block.fields;
-            fields["page_idx"] = page.page_index;
-            if (tags.empty()) {
-                blocks.push_back(fields);
-            } else {
-                const auto& type = fields.at("type").get_ref<const std::string&>();
-                Json para{{"type", fields.contains("text_level") ? "title" : type},
-                          {"content", fields.value(type == "table" ? "table_body" : "text", "")}};
-                for (const auto* key : {"category", "bbox", "text_level", "img_path"}) {
-                    if (const auto item = fields.find(key); item != fields.end()) para[key] = *item;
-                }
-                blocks.push_back(std::move(para));
-            }
-            content.push_back(std::move(fields));
-        };
-        if (tags.empty()) {
-            const auto cleaned = clean_layout_text(page.markdown);
-            const bool preserve_markdown = options.enable_formula && options.enable_table;
-            if (preserve_markdown) markdown += cleaned + "\n\n";
-            if (zipped || !preserve_markdown) {
-                for (auto& block : markdown_blocks(cleaned, options)) {
-                    if (preserve_markdown) block.markdown.clear();
-                    append(std::move(block));
-                }
-            }
-        } else {
-            std::size_t image_index = 0;
-            std::optional<decltype(document.render_pixmap(ctx, page.page_index, stop))> pixmap;
-            for (const auto& tag : tags) {
-                auto body = trim(clean_layout_text(tag.body));
-                const auto category = layout_category(tag.category);
-                Json fields{{"category", tag.category.empty() ? std::string_view("text") : tag.category}};
-                if (image_layout(category)) {
-                    if (zipped && !tag.boxes.empty()) {
-                        if (!crop_cleanup) {
-                            crop_dir = path.parent_path() / ("crop_images-" + random_id());
-                            if (!fs::create_directory(crop_dir)) {
-                                throw Failure(ErrorCode::export_conversion_failed, "could not create crop directory");
-                            }
-                            crop_cleanup.reset(&crop_dir);
-                        }
-                        if (!pixmap) pixmap.emplace(document.render_pixmap(ctx, page.page_index, stop));
-                        for (const auto& box : tag.boxes) {
-                            if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-                            const auto filename = "p" + std::to_string(page.page_index + 1) +
-                                                  "_" + std::to_string(image_index++) + ".png";
-                            const auto name = std::string(kZipImages) + filename;
-                            auto crop_path = crop_dir / filename;
-                            crop_png(ctx, pixmap->get(), box, crop_path);
-                            images.emplace_back(name, std::move(crop_path));
-                            auto image = fields;
-                            image["type"] = "image";
-                            image["img_path"] = name;
-                            image["image_caption"] = Json::array();
-                            image["bbox"] = mineru_bbox(box);
-                            append({std::move(image), "![](" + name + ")"});
-                        }
-                    }
-                    if (body == "[image]" || body == "[figure]") continue;
-                }
-                if (!tag.boxes.empty()) {
-                    auto box = tag.boxes.front();
-                    for (const auto& part : tag.boxes) {
-                        box = {std::min(box[0], part[0]), std::min(box[1], part[1]),
-                               std::max(box[2], part[2]), std::max(box[3], part[3])};
-                    }
-                    fields["bbox"] = mineru_bbox(box);
-                }
-                if (discarded_layout(category)) {
-                    fields["type"] = category;
-                    fields["content"] = std::move(body);
-                    discarded.push_back(std::move(fields));
-                    continue;
-                }
-                if (body.empty()) continue;
-                Block block;
-                if (category == "title" || category == "doc_title" || category == "paragraph_title" ||
-                    category == "section_title") {
-                    const auto level = title_level(body, tag.level);
-                    if (body.empty()) continue;
-                    block = text_block(std::move(body), options, level);
-                } else if (category == "table") {
-                    block = table_block(std::move(body), options);
-                } else if (category == "formula" || category == "equation" || category == "interline_equation") {
-                    block = equation_block(std::move(body), options);
-                } else {
-                    if (category.empty() || category == "text") {
-                        static const std::regex display_math(R"(\$\$([\s\S]*?)\$\$)");
-                        if (!options.enable_table && lowercase(body).find("<table") != body.npos) body = table_text(body);
-                        if (!options.enable_formula && options.model_version != "vlm")
-                            body = std::regex_replace(body, display_math, "$1");
-                    }
-                    block = text_block(std::move(body), options);
-                }
-                if (block.markdown.empty()) continue;
-                block.fields.update(fields);
-                append(std::move(block));
-            }
-        }
-        if (!zipped) continue;
-        constexpr std::array status_names{"ok", "recovered", "degraded"};
-        layout.push_back({{"page_idx", page.page_index}, {"page_size", parsed.size},
-                          {"status", status_names[static_cast<std::size_t>(page.status)]},
-                          {"output_tokens", page.output_tokens}, {"trimmed_tokens", page.trimmed_tokens},
-                          {"retried", page.retried}, {"warning", page.warning},
-                          {"para_blocks", std::move(blocks)}, {"discarded_blocks", std::move(discarded)}});
-        model.push_back({{"page_idx", page.page_index}, {"markdown", page.markdown}});
-    }
-    if (!zipped) {
-        write(path, markdown);
-        return;
-    }
-
-    const auto stem = fs::path(input_name).stem().string();
-    const std::array<std::pair<std::string, std::string>, 4> entries{{
-        {std::string(kZipMarkdown), std::move(markdown)},
-        {stem + std::string(kZipContentListSuffix), dump(content)},
-        {std::string(kZipLayout), dump({{"pdf_info", layout}, {"_backend", "ucor-xe"}, {"_version_name", "0.1.0"}})},
-        {stem + std::string(kZipModelSuffix), dump(model)}
-    }};
-    std::unique_ptr<zip_t, decltype(&zip_discard)> archive(
-        zip_open(path.c_str(), ZIP_CREATE | ZIP_TRUNCATE, nullptr), zip_discard);
-    if (!archive || zip_dir_add(archive.get(), kZipImages.data(), ZIP_FL_ENC_UTF_8) < 0) {
-        throw Failure(ErrorCode::export_conversion_failed, "could not create result ZIP");
-    }
-    const auto add_entry = [&](const std::string& name, zip_source_t* source) {
-        if (!source || zip_file_add(archive.get(), name.c_str(), source, ZIP_FL_ENC_UTF_8) < 0) {
-            if (source) zip_source_free(source);
-            throw Failure(ErrorCode::export_conversion_failed, "could not add ZIP entry");
-        }
-    };
-    for (const auto& [name, bytes] : entries) {
-        add_entry(name, zip_source_buffer(archive.get(), bytes.data(), bytes.size(), 0));
-    }
-    for (const auto& [name, image] : images) {
-        add_entry(name, zip_source_file(archive.get(), image.c_str(), 0, 0));
-    }
-    if (zip_close(archive.get()) < 0) {
-        throw Failure(ErrorCode::export_conversion_failed, "could not finalize result ZIP");
-    }
-    static_cast<void>(archive.release());
-}
-
 struct CurlEnvironment {
     CurlEnvironment() {
         if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
@@ -1242,33 +346,97 @@ Curl http_client(const std::string& url, std::stop_token& stop, long seconds, bo
 }
 
 struct InputFile {
-    std::ofstream stream;
-    std::uint64_t size = 0;
-    bool oversized = false;
+    DiskReservation disk;
+    FileDescriptor file;
+    const std::uint64_t limit;
+    std::uint64_t size = 0, reserved = 0;
+    std::exception_ptr failure;
 
-    explicit InputFile(const fs::path& path) : stream(path, std::ios::binary | std::ios::trunc) {
-        if (!stream) {
-            throw Failure(ErrorCode::read_failed, "could not open input destination");
+    InputFile(const fs::path& path, std::uint64_t maximum)
+        : disk(path.parent_path()),
+          file(new int(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600))), limit(maximum) {
+        if (*file < 0) fail_write();
+    }
+
+    void expect(std::uint64_t length) {
+        if (length > limit) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
+        if (length > size && length - size > reserved) {
+            disk.grow(length - size - reserved);
+            reserved = length - size;
         }
     }
 
-    bool append(const char* data, std::size_t length) {
-        if (length > kMaxFileBytes - size) {
-            oversized = true;
+    bool append(const char* data, std::size_t length) noexcept {
+        try {
+            if (length > limit - size) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
+            expect(size + length);
+            while (length) {
+                const auto count = ::write(*file, data, length);
+                if (count < 0 && errno == EINTR) continue;
+                if (count <= 0) fail_write();
+                size += count;
+                reserved -= count;
+                disk.consume(count);
+                data += count;
+                length -= count;
+            }
+            return true;
+        } catch (...) {
+            failure = std::current_exception();
             return false;
         }
-        stream.write(data, static_cast<std::streamsize>(length));
-        size += length;
-        return static_cast<bool>(stream);
+    }
+
+    void close() {
+        if (failure) std::rethrow_exception(failure);
+        if (::close(std::exchange(*file, -1)) != 0) fail_write();
+    }
+
+    [[noreturn]] static void fail_write() {
+        if (errno == ENOSPC || errno == EDQUOT)
+            throw DiskFull("insufficient disk space for input file");
+        throw Failure(ErrorCode::read_failed, "could not write input file");
     }
 };
 
-void download(const std::string& url, const fs::path& path, std::stop_token stop, bool allow_private_urls) {
-    InputFile file(path);
-    auto curl = http_client(url, stop, 120L, allow_private_urls);
+void download(const std::string& url, const fs::path& path, std::stop_token stop, const ServerConfig& config) {
+    InputFile file(path, config.max_file_bytes);
+    constexpr long minimum_rate = 16 * 1024;
+    const auto seconds = 120L + static_cast<long>((config.max_file_bytes + kMiB - 1) / kMiB);
+    auto curl = http_client(url, stop, seconds, config.allow_private_urls);
     curl_easy_setopt(curl.get(), CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl.get(), CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kMaxFileBytes));
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_LIMIT, minimum_rate);
+    curl_easy_setopt(curl.get(), CURLOPT_LOW_SPEED_TIME, 30L);
+    curl_easy_setopt(curl.get(), CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(config.max_file_bytes));
+    struct Headers {
+        InputFile& file;
+        bool successful = false;
+    } headers{file};
+    curl_easy_setopt(curl.get(), CURLOPT_HEADERDATA, &headers);
+    curl_easy_setopt(curl.get(), CURLOPT_HEADERFUNCTION,
+                     (+[](char* data, std::size_t size, std::size_t count, void* state) -> std::size_t {
+                         const std::string_view header(data, size * count);
+                         auto& [input, successful] = *static_cast<Headers*>(state);
+                         if (header.starts_with("HTTP/")) {
+                             const auto space = header.find(' ');
+                             successful = space != header.npos && header.substr(space + 1).starts_with('2');
+                         }
+                         constexpr std::string_view key = "Content-Length:";
+                         if (!successful || header.size() < key.size() ||
+                             strncasecmp(data, key.data(), key.size())) return header.size();
+                         const auto value = trim_view(header.substr(key.size()));
+                         std::uint64_t length{};
+                         const auto [end, status] = std::from_chars(value.data(), value.data() + value.size(), length);
+                         if (status != std::errc{} || end != value.data() + value.size()) return header.size();
+                         try {
+                             input.expect(length);
+                             return header.size();
+                         } catch (...) {
+                             input.failure = std::current_exception();
+                             return 0;
+                         }
+                     }));
     curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &file);
     curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION,
                      +[](char* data, std::size_t size, std::size_t count, void* output) -> std::size_t {
@@ -1276,18 +444,15 @@ void download(const std::string& url, const fs::path& path, std::stop_token stop
                          return static_cast<InputFile*>(output)->append(data, length) ? length : 0;
                      });
     const auto status = curl_easy_perform(curl.get());
+    file.close();
+    if (status == CURLE_FILESIZE_EXCEEDED)
+        throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
+    if (status == CURLE_OPERATION_TIMEDOUT)
+        throw Failure(ErrorCode::read_timeout, "input download timed out");
     long http = 0;
     curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http);
-    file.stream.close();
-    if (file.oversized || status == CURLE_FILESIZE_EXCEEDED) {
-        throw Failure(ErrorCode::file_too_large, "input exceeds 200 MiB");
-    }
-    if (status == CURLE_OPERATION_TIMEDOUT) {
-        throw Failure(ErrorCode::read_timeout, "input download timed out");
-    }
-    if (status != CURLE_OK || http < 200 || http >= 300 || !file.stream) {
+    if (status != CURLE_OK || http < 200 || http >= 300)
         throw Failure(ErrorCode::read_failed, "input download failed");
-    }
 }
 
 struct Delivery {
@@ -1367,8 +532,12 @@ Json fields(const Task& task) {
     if (result.full_zip_url) data["full_zip_url"] = *result.full_zip_url;
     if (result.extract_progress) {
         const auto& progress = *result.extract_progress;
-        data["extract_progress"] = {{"extracted_pages", progress.extracted_pages},
-                                    {"total_pages", progress.total_pages}, {"start_time", progress.start_time}};
+        auto& value = data["extract_progress"];
+        value = {{"extracted_pages", progress.extracted_pages}, {"total_pages", progress.total_pages},
+                 {"start_time", progress.start_time}};
+        if (progress.current_segment) value["current_segment"] = *progress.current_segment;
+        if (progress.segment_pages) value["segment_pages"] = *progress.segment_pages;
+        if (progress.phase) value["phase"] = *progress.phase;
     }
     return data;
 }
@@ -1391,105 +560,15 @@ Json batch_result(std::string_view id, const Batch& batch) {
 
 }
 
-namespace engine {
-
-std::size_t layout_content_size(std::string_view raw) {
-    const auto measure = [](std::string_view body, std::string_view category) -> std::size_t {
-        auto text = trim(clean_layout_text(body));
-        static const std::regex table_tags(R"(</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)\b[^>]*>)", std::regex::icase);
-        if (category == "table" || std::regex_search(text, table_tags)) text = table_text(text);
-        static const std::regex placeholders(R"((?:[[:space:][:punct:]]|&nbsp;|&#160;| |　|。|，|、|；|：|！|？|…|—|－|·)*)");
-        if (std::regex_match(text, placeholders)) return 0;
-        if (text == "[non-text]" || text == "[unreadable]" || text == "[image]" || text == "[figure]") return 0;
-        if (text.starts_with('[') && text.find_first_not_of("[]0123456789+-.eE,， \t\r\n") == text.npos)
-            return 0;
-        if (std::ranges::none_of(text, [](unsigned char ch) { return ch >= 128 || std::isalnum(ch); })) return 0;
-        return std::ranges::count_if(text, [](unsigned char ch) { return !std::isspace(ch); });
-    };
-    const auto tags = layout_tags(raw);
-    if (tags.empty()) return measure(raw, {});
-    std::size_t size = 0;
-    for (const auto& tag : tags) {
-        const auto category = layout_category(tag.category);
-        if (discarded_layout(category)) continue;
-        size += measure(tag.body, category);
-        if (image_layout(category)) size += tag.boxes.size();
-    }
-    return size;
-}
-
-}
-
-std::shared_ptr<RasterDocument> open_raster_document(const fs::path& path) {
-    const auto* mime = document_type(path);
-    auto handle = std::make_shared<RasterDocument>();
-    auto* ctx = handle->context.get();
-    if (!ctx) {
-        throw Failure(ErrorCode::input_conversion_failed, "could not initialize rasterizer");
-    }
-    handle->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (handle->fd < 0) {
-        throw Failure(ErrorCode::page_count_failed, "could not open input file");
-    }
-    handle->filename = "/proc/self/fd/" + std::to_string(handle->fd);
-    handle->mime = mime;
-    fz_try(ctx) {
-        fz_register_document_handlers(ctx);
-    }
-    fz_catch(ctx) {
-        throw Failure(ErrorCode::page_count_failed, fz_caught_message(ctx));
-    }
-    const auto document = handle->open(ctx, ErrorCode::page_count_failed);
-    int count = 0;
-    fz_var(count);
-    fz_try(ctx) {
-        count = fz_count_pages(ctx, document.get());
-    }
-    fz_catch(ctx) {
-        throw Failure(ErrorCode::page_count_failed, fz_caught_message(ctx));
-    }
-    if (count <= 0) {
-        throw Failure(ErrorCode::page_count_failed, "document has no pages");
-    }
-    if (static_cast<std::uint32_t>(count) > kMaxPages) {
-        throw Failure(ErrorCode::too_many_pages, "document exceeds 200 pages");
-    }
-    handle->page_count = static_cast<std::uint32_t>(count);
-    return handle;
-}
-
-DocumentPages WindowManager::open_document(const fs::path& path, std::stop_token stop) {
-    auto handle = open_raster_document(path);
-    const auto page_count = handle->page_count;
-    const PageSource render = [handle = std::move(handle), stop](std::uint32_t index) {
-        return handle->render(index, stop);
-    };
-    return {page_count, engine::raster_page_source(render, render, page_count)};
-}
-
-void parse_local_document(WindowManager& windows, const fs::path& input, const fs::path& output,
-                          const fs::path& golden, std::stop_token stop) {
-    if (!golden.empty()) fs::create_directories(golden);
-    const auto document = open_raster_document(input);
-    const auto pages = parse_pages(windows, *document, selected_pages({}, document->page_count), stop, {}, golden);
-    if (!golden.empty()) {
-        Json entries = Json::array();
-        for (const auto& page : pages) {
-            entries.push_back({{"page_idx", page.result.page_index}, {"page_size", page.size},
-                               {"image", "page_" + std::to_string(page.result.page_index) + ".ppm"},
-                               {"markdown", page.result.markdown}});
-        }
-        write(golden / "manifest.json", dump({{"model_revision", kModelRevision}, {"pages", entries}}));
-    }
-    write_result(output, input.filename().string(), pages, {}, *document, stop);
-}
-
 void ServerConfig::validate() const {
     if (bearer_token.empty() && !allow_insecure_no_auth &&
         host != "127.0.0.1" && host != "::1" && host != "localhost") {
         throw std::invalid_argument("non-loopback listening requires --token or --allow-insecure-no-auth");
     }
     if (!retention_seconds) throw std::invalid_argument("retention must be greater than zero");
+    if (!max_file_bytes || max_file_bytes > std::numeric_limits<std::size_t>::max() ||
+        max_file_bytes > std::numeric_limits<curl_off_t>::max() || max_file_bytes > 64 * 1024 * kMiB)
+        throw std::invalid_argument("--max-file-bytes must be between 1 and 64 GiB in bytes");
 }
 
 struct MinerUServer::Impl {
@@ -1656,11 +735,12 @@ struct MinerUServer::Impl {
         const auto path = task->directory / "input";
         try {
             fs::create_directories(task->directory);
-            InputFile file(path);
+            InputFile file(path, config.max_file_bytes);
+            file.expect(request.get_header_value_u64("Content-Length"));
             const auto received = read([&](const char* data, std::size_t size) { return file.append(data, size); });
-            file.stream.close();
-            if (file.oversized) throw Failure(ErrorCode::file_too_large, "input exceeds 200 MiB");
-            if (!received || !file.stream) throw Failure(ErrorCode::read_failed, "upload did not finish");
+            file.close();
+            if (response.status == 413) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
+            if (!received) throw Failure(ErrorCode::read_failed, "upload did not finish");
             if (file.size == 0) throw Failure(ErrorCode::empty_file, "empty upload");
             {
                 std::lock_guard lock(mutex);
@@ -1687,8 +767,12 @@ struct MinerUServer::Impl {
             }
             const auto* api = dynamic_cast<const Failure*>(&failure);
             const auto code = api ? api->code : ErrorCode::internal_error;
-            reject(response, code, failure.what(), code == ErrorCode::access_denied ? 403 :
-                   code == ErrorCode::file_too_large ? 413 : api ? 400 : 500);
+            response.set_header("Connection", "close");
+            const auto* filesystem = dynamic_cast<const fs::filesystem_error*>(&failure);
+            const bool disk_full = dynamic_cast<const DiskFull*>(&failure) ||
+                                   (filesystem && filesystem->code() == std::errc::no_space_on_device);
+            reject(response, code, failure.what(), disk_full ? 507 :
+                   code == ErrorCode::access_denied ? 403 : code == ErrorCode::file_too_large ? 413 : api ? 400 : 500);
         }
     }
 
@@ -1786,19 +870,30 @@ struct MinerUServer::Impl {
             const auto input = task->directory / "input";
             try {
                 fs::create_directories(task->directory);
-                if (!task->input.url.empty()) download(task->input.url, input, stop, config.allow_private_urls);
-                const auto document = open_raster_document(input);
-                const auto selected = selected_pages(task->input.ranges, document->page_count);
+                if (!task->input.url.empty()) download(task->input.url, input, stop, config);
+                const auto initial = plan_document_segment(task->directory, {1, true, 0, 0, 0}, 0, 1);
+                const auto document = open_raster_document(input, initial.mupdf_store_bytes);
+                const PageSelection selected(task->input.ranges, raster_page_count(*document));
                 {
                     std::lock_guard lock(mutex);
                     task->result.state = TaskState::running;
-                    task->result.extract_progress = Progress{0, static_cast<std::uint32_t>(selected.size()), now()};
+                    task->result.extract_progress = Progress{0, selected.total_count(), now(), {}, {}, "parsing"};
                 }
-                const auto pages = parse_pages(windows, *document, selected, stop, [&](std::uint32_t count) {
+                ResultWriter writer(task->directory / "full.zip", task->input.name, selected, *task->options, *document, stop);
+                parse_document(windows, *document, selected, writer, task->directory, stop,
+                               [&](std::uint32_t count, std::uint32_t segment, const SegmentPlan* plan) {
                     std::lock_guard lock(mutex);
-                    task->result.extract_progress->extracted_pages = count;
+                    auto& progress = *task->result.extract_progress;
+                    progress.extracted_pages = count;
+                    if (plan) {
+                        progress.current_segment = segment;
+                        progress.segment_pages = plan->segment_pages;
+                    }
                 });
-                write_result(task->directory / "full.zip", task->input.name, pages, *task->options, *document, stop);
+                writer.finish([&] {
+                    std::lock_guard lock(mutex);
+                    task->result.extract_progress->phase = "packaging";
+                });
             } catch (const Failure& failure) {
                 code = failure.code;
                 error = failure.what();
@@ -1808,7 +903,8 @@ struct MinerUServer::Impl {
                 if (error.empty()) error = "parsing failed";
             }
             std::error_code ignored;
-            fs::remove(input, ignored);
+            if (code == ErrorCode::ok) fs::remove(input, ignored);
+            else fs::remove_all(task->directory, ignored);
             std::lock_guard lock(mutex);
             finish(task, code, std::move(error));
         }
@@ -1874,7 +970,7 @@ struct MinerUServer::Impl {
         const auto token = "Bearer " + config.bearer_token;
         const FileDescriptor web_root(config.web_dir.empty() ? nullptr :
             new int(::open(config.web_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-        http.set_payload_max_length(kMaxFileBytes);
+        http.set_payload_max_length(static_cast<std::size_t>(config.max_file_bytes));
         http.set_ipv6_v6only(false);
         http.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
             const std::string_view path = request.path;
@@ -1900,7 +996,13 @@ struct MinerUServer::Impl {
             answer(response, {{"success", false}, {"msgCode", kInvalidToken}, {"msg", "user authenticate failed"}}, 401);
             return httplib::Server::HandlerResponse::Handled;
         });
-        http.set_pre_request_handler([](const httplib::Request& request, httplib::Response& response) {
+        http.set_pre_request_handler([&](const httplib::Request& request, httplib::Response& response) {
+            if (request.method == "PUT" && std::regex_match(request.path, upload_pattern) &&
+                request.get_header_value_u64("Content-Length") > config.max_file_bytes) {
+                response.set_header("Connection", "close");
+                reject(response, ErrorCode::file_too_large, "input exceeds configured byte limit", 413);
+                return httplib::Server::HandlerResponse::Handled;
+            }
             if (request.method == "POST" &&
                 (request.path == kSubmitUrl || request.path == kSubmitUrls || request.path == kPrepareUploads) &&
                 request.get_header_value_u64("Content-Length") > max_json_bytes) {
@@ -1909,6 +1011,11 @@ struct MinerUServer::Impl {
                 return httplib::Server::HandlerResponse::Handled;
             }
             return httplib::Server::HandlerResponse::Unhandled;
+        });
+        http.set_error_handler([&](const httplib::Request& request, httplib::Response& response) {
+            if (response.body.empty() && request.method == "PUT" && std::regex_match(request.path, upload_pattern) &&
+                (response.status == 413 || request.get_header_value_u64("Content-Length") > config.max_file_bytes))
+                reject(response, ErrorCode::file_too_large, "input exceeds configured byte limit", 413);
         });
         http.set_exception_handler([](const httplib::Request&, httplib::Response& response, std::exception_ptr) {
             reject(response, ErrorCode::internal_error, "internal server error", 500);
@@ -1946,6 +1053,7 @@ struct MinerUServer::Impl {
         });
         http.Get(download_route, [&](const auto& req, auto& res) {
             std::shared_ptr<std::ifstream> file;
+            std::string name;
             {
                 std::lock_guard lock(mutex);
                 const auto task = downloads.find(req.matches[1].str());
@@ -1955,12 +1063,18 @@ struct MinerUServer::Impl {
                 }
                 file = std::make_shared<std::ifstream>(task->second->directory / "full.zip",
                                                       std::ios::binary | std::ios::ate);
+                name = fs::path(task->second->input.name).stem().string();
             }
             const auto size = file->tellg();
             if (size < 0) {
                 reject(res, ErrorCode::read_failed, "could not open result ZIP", 404);
                 return;
             }
+            for (auto& ch : name) {
+                if (!identifier(std::string_view(&ch, 1), 1, "._-")) ch = '_';
+            }
+            if (name.empty() || name == "." || name == "..") name = "document";
+            res.set_header("Content-Disposition", "attachment; filename=\"" + name + ".zip\"");
             res.set_content_provider(static_cast<std::size_t>(size), "application/zip",
                 [file = std::move(file)](std::size_t offset, std::size_t length, httplib::DataSink& sink) {
                     std::array<char, 64 * 1024> buffer{};
@@ -1989,8 +1103,8 @@ struct MinerUServer::Impl {
                          {"processing_tasks", count(TaskState::converting) + count(TaskState::running)},
                          {"completed_tasks", count(TaskState::done)}, {"failed_tasks", count(TaskState::failed)},
                          {"waiting_upload_tasks", count(TaskState::waiting_file)}, {"max_queue_size", kMaxPendingTasks},
-                         {"max_batch_files", kMaxBatchFiles}, {"max_file_bytes", kMaxFileBytes},
-                         {"max_pages", static_cast<std::size_t>(kMaxPages)},
+                         {"max_batch_files", kMaxBatchFiles}, {"max_file_bytes", config.max_file_bytes},
+                         {"max_pages", nullptr},
                          {"task_ttl_sec", static_cast<std::uint64_t>(config.retention_seconds)}});
         });
 

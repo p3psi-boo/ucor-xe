@@ -22,6 +22,8 @@ public:
     explicit Drafter(const Tokenizer& tokenizer);
     ~Drafter();
 
+    static std::uint64_t page_host_bytes(std::uint32_t max_tokens, std::size_t max_text_bytes) noexcept;
+    void clear_history();
     void reset_document(std::uint32_t max_slots = 16);
     void init_slot(std::uint32_t slot_id, std::uint32_t page_id);
     void publish_completed_page(std::uint32_t page_id, std::span<const std::int32_t> tokens);

@@ -105,7 +105,8 @@
           "200": { "description": "上传成功并自动入队解析" },
           "403": { "description": "上传链接已过期" },
           "409": { "description": "当前文件正在上传中，请勿并发重复上传" },
-          "413": { "description": "文件大小超过服务端限制（默认 200 MiB）" }
+          "413": { "description": "文件大小超过服务端限制（默认 200 MiB）" },
+          "507": { "description": "服务端磁盘空间不足，拒绝接收上传文件" }
         }
       }
     },
@@ -292,7 +293,7 @@
           "max_queue_size": { "type": "integer", "description": "最大排队容量" },
           "max_batch_files": { "type": "integer", "description": "单批次最大文件数" },
           "max_file_bytes": { "type": "integer", "description": "单文件最大字节数" },
-          "max_pages": { "type": "integer", "description": "单文档最大页数" },
+          "max_pages": { "type": ["integer", "null"], "description": "单文档最大页数；为 null 时不限制页数，由后台根据系统资源自动分段处理" },
           "task_ttl_sec": { "type": "integer", "description": "任务与产物保留秒数" }
         }
       },
@@ -339,7 +340,14 @@
         "properties": {
           "extracted_pages": { "type": "integer", "description": "已解析页数" },
           "total_pages": { "type": "integer", "description": "总页数" },
-          "start_time": { "type": "string", "description": "开始解析时间" }
+          "start_time": { "type": "string", "description": "开始解析时间" },
+          "current_segment": { "type": "integer", "description": "当前分段序号（从 1 开始）" },
+          "segment_pages": { "type": "integer", "description": "当前分段页数" },
+          "phase": {
+            "type": "string",
+            "enum": ["parsing", "packaging"],
+            "description": "当前阶段（parsing：分段解析中；packaging：结果打包中）"
+          }
         }
       },
       "ExtractResultItem": {

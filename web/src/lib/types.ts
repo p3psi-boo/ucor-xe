@@ -12,6 +12,9 @@ export interface ExtractProgress {
   extracted_pages: number;
   total_pages: number;
   start_time?: string;
+  current_segment?: number;
+  segment_pages?: number;
+  phase?: 'parsing' | 'packaging';
 }
 
 export interface ExtractResultItem {
@@ -108,7 +111,7 @@ export interface HealthStatus {
   max_queue_size: number;
   max_batch_files: number;
   max_file_bytes: number;
-  max_pages: number;
+  max_pages: number | null;
   task_ttl_sec: number;
 }
 

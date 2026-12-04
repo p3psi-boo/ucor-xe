@@ -27,6 +27,7 @@ public:
     Tokenizer& operator=(const Tokenizer&) = delete;
 
     std::vector<std::int32_t> encode(std::string_view utf8) const;
+    std::size_t max_decoded_token_bytes() const noexcept;
     std::string decode(std::span<const std::int32_t> ids) const;
 
 private:

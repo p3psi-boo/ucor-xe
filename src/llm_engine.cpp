@@ -60,6 +60,14 @@ constexpr U kInt8AttentionSplits = 4;
 constexpr bool use_int8_attention_splitk(U rows) {
     return rows <= kBatchSlots;
 }
+constexpr std::array kHostPlaneBlockBytes{
+    E::kBlockSize * E::kHiddenSize,
+    E::kBlockSize * kV2ScaleCols * 2,
+    E::kBlockSize * E::kHiddenSize,
+    E::kBlockSize * kV2ScaleCols * 2,
+    E::kBlockSize * E::kHeadDim * 2,
+    E::kIndexKvRowBytes
+};
 constexpr U kV2MaskWords = kV2KvBlocks / 32;
 constexpr auto kGlobalVisionBytes = std::uint64_t{VisionEncoder::kGlobalTokens} * E::kMainKvRowBytes;
 constexpr std::size_t kEmbedStagingBytes = kMaxPrefillRows * E::kMainKvRowBytes;
@@ -701,14 +709,16 @@ struct LlmEngine::Impl : LlmWorkspace {
 
     void transfer_slot(std::span<const U> blocks, SwappedSlotData& swap, bool restore) {
         const auto planes = std::array{
-            std::tuple{key_cache, &swap.k8, kBlockSize * kHiddenSize},
-            std::tuple{key_scale, &swap.kscale, kBlockSize * kV2ScaleCols * 2},
-            std::tuple{value_cache, &swap.v8, kBlockSize * kHiddenSize},
-            std::tuple{value_scale, &swap.vscale, kBlockSize * kV2ScaleCols * 2},
-            std::tuple{index_cache, &swap.index_k, kBlockSize * kHeadDim * 2},
-            std::tuple{kbar_cache, &swap.kbar, kIndexKvRowBytes}
+            std::pair{key_cache, &swap.k8},
+            std::pair{key_scale, &swap.kscale},
+            std::pair{value_cache, &swap.v8},
+            std::pair{value_scale, &swap.vscale},
+            std::pair{index_cache, &swap.index_k},
+            std::pair{kbar_cache, &swap.kbar}
         };
-        for (const auto& [cache, host_cache, block_bytes] : planes) {
+        for (std::size_t i = 0; i < planes.size(); ++i) {
+            const auto& [cache, host_cache] = planes[i];
+            const auto block_bytes = kHostPlaneBlockBytes[i];
             if (!restore) {
                 host_cache->resize(kLayers * blocks.size() * block_bytes);
             }
@@ -1655,6 +1665,13 @@ bool LlmEngine::command_buffer_enabled() const noexcept {
 
 U LlmEngine::total_kv_blocks() const noexcept {
     return impl_->model.is_v2() ? kV2KvBlocks : kPhysicalBlocks;
+}
+
+std::uint64_t LlmEngine::slot_host_eviction_bytes(U max_tokens) const noexcept {
+    const auto blocks = ceil_div(std::min(max_tokens, kV2KvSlots), kBlockSize);
+    std::uint64_t bytes = 0;
+    for (const auto block_bytes : kHostPlaneBlockBytes) bytes += std::uint64_t{kLayers} * blocks * block_bytes;
+    return bytes;
 }
 
 U LlmEngine::free_kv_blocks() const noexcept {

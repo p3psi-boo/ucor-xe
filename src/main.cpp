@@ -7,6 +7,8 @@
 #include "ucor/vision_encoder.hpp"
 #include "ucor/window_manager.hpp"
 
+#include "result_writer.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -27,7 +29,7 @@ namespace ucor {
 
 void parse_local_document(WindowManager& windows, const std::filesystem::path& input,
                           const std::filesystem::path& output, const std::filesystem::path& golden,
-                          std::stop_token stop);
+                          std::stop_token stop, const std::function<void()>& finish_golden);
 
 namespace engine {
 void enable_parse_stage_stats();
@@ -65,14 +67,16 @@ constexpr std::string_view usage =
     "ucor-xe parse INPUT --model FILE [-o OUTPUT.md|OUTPUT.zip] [--dump-golden DIR] [--profile]\n"
     "ucor-xe serve --model FILE [--host ::] [--port 8000] [--token TOKEN]\n"
     "              [--public-base-url URL] [--data-dir DIR] [--web-dir DIR] [--webhook-uid UID]\n"
+    "              [--max-file-bytes BYTES (default 209715200)]\n"
     "              [--retention-seconds 86400] [--allow-insecure-no-auth] [--allow-private-urls]\n"
     "ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]\n"
     "v2 options: [--batch-pages N (1..16, default 15) | --strict-serial] [--w4a8] [--no-cmd-buf]\n"
     "parse and serve accept --no-speculative. All commands accept --kernels DIR and --backend auto|l0|ocl (default auto).\n"
     "UCOR_XE_MODEL can supply --model. UCOR_XE_WEB_DIR can supply --web-dir.\n";
 
-std::uint32_t bounded_number(std::string_view value, std::uint32_t maximum, std::string_view flag) {
-    std::uint32_t number = 0;
+template<class Number>
+Number bounded_number(std::string_view value, Number maximum, std::string_view flag) {
+    Number number = 0;
     const auto [end, status] = std::from_chars(value.data(), value.data() + value.size(), number);
     if (status != std::errc{} || end != value.data() + value.size() || !number || number > maximum) {
         throw std::invalid_argument("invalid value for " + std::string(flag));
@@ -108,7 +112,7 @@ Arguments arguments(int argc, char** argv) {
             else if (backend == "ocl") options.backend = BackendKind::OpenCL;
             else throw std::invalid_argument("--backend expects auto, l0, or ocl");
         } else if (flag == "--batch-pages") {
-            options.window.batch_pages = bounded_number(value(), 16, flag);
+            options.window.batch_pages = bounded_number(value(), 16U, flag);
             explicit_batch = true;
         } else if (flag == "--strict-serial") options.window.strict_serial = true;
         else if (flag == "--no-speculative") options.window.enable_speculative = false;
@@ -118,10 +122,13 @@ Arguments arguments(int argc, char** argv) {
         else if (options.command == Command::parse && flag == "--dump-golden") options.golden = value();
         else if (options.command == Command::serve && flag == "--host") options.server.host = value();
         else if (options.command == Command::serve && flag == "--port") {
-            options.server.port = static_cast<std::uint16_t>(bounded_number(value(), 65535, flag));
+            options.server.port = static_cast<std::uint16_t>(bounded_number(value(), 65535U, flag));
         } else if (options.command == Command::serve && flag == "--token") options.server.bearer_token = value();
         else if (options.command == Command::serve && flag == "--public-base-url") options.server.public_base_url = value();
         else if (options.command == Command::serve && flag == "--data-dir") options.server.work_dir = value();
+        else if (options.command == Command::serve && flag == "--max-file-bytes") {
+            options.server.max_file_bytes = bounded_number(value(), std::numeric_limits<std::uint64_t>::max(), flag);
+        }
         else if (options.command == Command::serve && flag == "--web-dir") {
             options.server.web_dir = value();
             explicit_web_dir = true;
@@ -131,7 +138,7 @@ Arguments arguments(int argc, char** argv) {
         else if (options.command == Command::serve && flag == "--retention-seconds") {
             options.server.retention_seconds = bounded_number(value(), std::numeric_limits<std::uint32_t>::max(), flag);
         } else if (options.command == Command::bench && flag == "--decode-tokens") {
-            options.decode_tokens = bounded_number(value(), 4096, flag);
+            options.decode_tokens = bounded_number(value(), 4096U, flag);
         } else if (options.command != Command::serve && flag == "--profile") {
             options.profile = true;
         } else if (options.command == Command::bench && flag == "--ignore-eos") {
@@ -249,26 +256,26 @@ private:
     std::jthread thread_;
 };
 
-void write_file(const fs::path& path, std::span<const std::byte> bytes) {
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    output.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    output.close();
-    if (!output) throw std::runtime_error("could not write golden tensor");
-}
-
 void parse(const Arguments& options, Runtime& runtime, const Model& model, const Tokenizer& tokenizer,
            std::stop_token stop) {
     if (options.profile) engine::enable_parse_stage_stats();
-    Json tensors = Json::array();
+    std::optional<engine::TemporaryDirectory> golden;
+    std::optional<engine::JsonArrayFile> tensors;
+    const auto prefix = "{\"model_revision\":" + engine::dump(model.metadata().model_revision) + ",\"tensors\":[";
+    std::uint64_t sequence = 0;
     std::shared_ptr<const GoldenSink> capture;
     if (!options.golden.empty()) {
         fs::create_directories(options.golden);
+        golden.emplace(options.golden);
+        tensors.emplace(golden->path() / "tensors.json", prefix, "]}");
         capture = std::make_shared<const GoldenSink>(
             [&](std::string_view name, std::string_view dtype, std::span<const std::uint32_t> shape,
                 std::span<const std::byte> bytes) {
-                const auto file = std::to_string(tensors.size()) + "_" + std::string(name) + ".bin";
-                write_file(options.golden / file, bytes);
-                tensors.push_back({{"name", name}, {"dtype", dtype}, {"shape", shape}, {"file", file}});
+                const auto file = std::to_string(sequence++) + "_" + std::string(name) + ".bin";
+                engine::OutputFile output(golden->path() / file);
+                output.append({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+                output.close();
+                tensors->append({{"name", name}, {"dtype", dtype}, {"shape", shape}, {"file", file}});
             });
         engine::vision_golden(runtime, &capture);
     }
@@ -278,15 +285,19 @@ void parse(const Arguments& options, Runtime& runtime, const Model& model, const
     };
     try {
         WindowManager windows(runtime, model, tokenizer, options.window);
-        parse_local_document(windows, options.input, options.output, options.golden, stop);
+        parse_local_document(windows, options.input, options.output, golden ? golden->path() : fs::path{}, stop,
+                             [&] {
+            if (!golden) return;
+            clear_capture();
+            tensors->close();
+        });
     } catch (...) {
         if (capture) clear_capture();
         throw;
     }
-    if (capture) {
-        clear_capture();
-        const auto manifest = Json{{"model_revision", model.metadata().model_revision}, {"tensors", std::move(tensors)}}.dump(2);
-        write_file(options.golden / "tensors.json", std::as_bytes(std::span(manifest)));
+    if (golden) {
+        for (const auto& entry : fs::directory_iterator(golden->path()))
+            fs::rename(entry.path(), options.golden / entry.path().filename());
     }
 }
 

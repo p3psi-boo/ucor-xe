@@ -2,6 +2,7 @@
 
 #include "ucor/llm_engine.hpp"
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -11,6 +12,11 @@
 #include <vector>
 
 namespace ucor {
+
+namespace engine {
+struct EngineLimits;
+struct SegmentPlan;
+}
 
 class Model;
 class Runtime;
@@ -34,7 +40,9 @@ struct PageResult {
 };
 
 using PageSource = std::function<PageRgb8(std::uint32_t)>;
-using PageSink = std::function<void(PageResult)>;
+using PageSize = std::array<std::uint32_t, 2>;
+using PageSink = std::function<void(PageResult, PageSize)>;
+using SegmentPlanner = std::function<engine::SegmentPlan(std::uint32_t start, const engine::EngineLimits&)>;
 
 struct WindowConfig {
     std::uint32_t pages_per_window = 2;
@@ -60,9 +68,11 @@ public:
     ~WindowManager();
 
     const Runtime& runtime() const noexcept;
+    const WindowConfig& config() const noexcept;
 
     static DocumentPages open_document(const std::filesystem::path& path, std::stop_token stop = {});
-    void parse(std::uint32_t page_count, PageSource source, PageSink sink, std::stop_token stop);
+    void parse(std::uint32_t page_count, std::uint32_t document_pages, PageSource source,
+               const SegmentPlanner& planner, const PageSink& sink, std::stop_token stop, bool golden = false);
 
 private:
     struct Impl;
