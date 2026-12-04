@@ -54,11 +54,12 @@ constexpr U kIdentityRows = std::max(kMaxPrefillRows, E::kPhysicalBlocks);
 constexpr U kSpliceRows = E::kLocalTokens + E::kBlockSize + VisionEncoder::kGlobalTokens + 1;
 constexpr U kNoPage = UINT32_MAX;
 constexpr U kNoBlock = UINT32_MAX;
-constexpr U kBatchSlots = 16;
-constexpr U kInt8AttentionSplits = 4;
+constexpr U kV2BatchSlots = 16;
+constexpr U kAttentionSplits = 4;
+constexpr std::array<U, 10> kGraphRows{1, 2, 4, 8, 12, 16, 24, 32, 48, 64};
 
 constexpr bool use_int8_attention_splitk(U rows) {
-    return rows <= kBatchSlots;
+    return rows <= kV2BatchSlots;
 }
 constexpr std::array kHostPlaneBlockBytes{
     E::kBlockSize * E::kHiddenSize,
@@ -68,7 +69,16 @@ constexpr std::array kHostPlaneBlockBytes{
     E::kBlockSize * E::kHeadDim * 2,
     E::kIndexKvRowBytes
 };
-constexpr U kV2MaskWords = kV2KvBlocks / 32;
+constexpr std::array kV3HostPlaneBlockBytes{
+    E::kBlockSize * kV3KvScaleCols * (E::kHeadDim / 2),
+    E::kBlockSize * kV3KvScaleCols * 2,
+    E::kBlockSize * kV3KvScaleCols * (E::kHeadDim / 2),
+    E::kBlockSize * kV3KvScaleCols * 2,
+    E::kBlockSize * E::kHeadDim * 2,
+    E::kIndexKvRowBytes
+};
+static_assert(kV3HostPlaneBlockBytes == std::array<U, 6>{20480, 640, 20480, 640, 8192, 512});
+static_assert(kernels::sr_swa_int8_splitk_scratch_bytes(kV3BatchSlots, kAttentionSplits) == 1331200);
 constexpr auto kGlobalVisionBytes = std::uint64_t{VisionEncoder::kGlobalTokens} * E::kMainKvRowBytes;
 constexpr std::size_t kEmbedStagingBytes = kMaxPrefillRows * E::kMainKvRowBytes;
 static_assert(kV2K8End - kV2K8Off == std::uint64_t{E::kLayers} * kV2KvSlots * E::kHiddenSize &&
@@ -77,9 +87,9 @@ static_assert(kV2K8End - kV2K8Off == std::uint64_t{E::kLayers} * kV2KvSlots * E:
               kV2VScaleEnd - kV2VScaleOff == kV2KScaleEnd - kV2KScaleOff &&
               kV2IndexKEnd - kV2IndexKOff == std::uint64_t{E::kLayers} * kV2KvSlots * E::kHeadDim * 2 &&
               kV2KBarEnd - kV2KBarOff == std::uint64_t{E::kLayers} * kV2KvBlocks * E::kIndexKvRowBytes);
-static_assert(kV2P0VisionOutReserve >= kBatchSlots * kGlobalVisionBytes);
+static_assert(kV2P0VisionOutReserve >= kV2BatchSlots * kGlobalVisionBytes);
 using SpliceSlots = std::array<U, kSpliceRows>;
-using DecodeIds = std::array<I, kBatchSlots>;
+using DecodeIds = std::array<I, kV3BatchSlots>;
 
 U next_workspace_gen() {
     static std::atomic<U> last{0};
@@ -218,7 +228,7 @@ struct LlmWorkspace {
     std::array<std::array<DeviceSpan, 3>, E::kLayers> expert_offsets{};
     std::uint64_t p3_end;
 
-    constexpr explicit LlmWorkspace(std::uint64_t start) : p3_end(start) {
+    constexpr explicit LlmWorkspace(std::uint64_t start, bool v3 = false) : p3_end(start) {
         auto alloc = [&](std::uint64_t bytes) {
             const DeviceSpan s{static_cast<U>(PoolId::P3), p3_end, bytes};
             p3_end = *align_up(p3_end + bytes, kTensorAlignment);
@@ -237,11 +247,11 @@ struct LlmWorkspace {
         index_float = alloc(kMaxPrefillRows * E::kIndexKvRowBytes);
         query_float = alloc(kMaxPrefillRows * E::kIndexKvRowBytes);
         gate = half(kMaxPrefillRows, E::kDenseIntermediateSize);
-        up = half(kMaxPrefillRows, E::kDenseIntermediateSize);
+        up = v3 ? DeviceSpan{} : half(kMaxPrefillRows, E::kDenseIntermediateSize);
         shared = half(kMaxPrefillRows, E::kHiddenSize);
         routed = half(kJobs, E::kHiddenSize);
         moe_gate = half(kJobs, E::kExpertIntermediateSize);
-        moe_up = half(kJobs, E::kExpertIntermediateSize);
+        moe_up = v3 ? DeviceSpan{} : half(kJobs, E::kExpertIntermediateSize);
         gate_logits = alloc(kMaxPrefillRows * E::kRoutedExperts * sizeof(float));
         experts = alloc(kJobs * sizeof(U));
         probs = alloc(kJobs * sizeof(float));
@@ -270,44 +280,58 @@ static_assert(LlmWorkspace(kW4HeadPoolBytes[3]).p3_end + VisionEncoder::kIm2colB
 
 struct V2Host {
     std::array<BatchRowMeta, kMaxPrefillRows> rows;
-    std::array<std::array<U, kV2MaskWords>, kMaxPrefillRows> allow;
-    std::array<std::array<U, kV2KvBlocks>, kBatchSlots> table;
-    std::array<U, kV2KvBlocks> kbar_ids;
-    std::array<U, kV2KvBlocks> kbar_lens;
+    std::array<U, (kV3KvBlocks / 32) * kMaxPrefillRows> allow;
+    std::array<std::array<U, kV3KvBlocks>, kV3BatchSlots> table;
+    std::array<U, kV3KvBlocks> kbar_ids;
+    std::array<U, kV3KvBlocks> kbar_lens;
     std::array<I, kMaxPrefillRows> result;
 };
 
 struct V2Workspace {
     DeviceSpan rows, allow, table, kbar_ids, scores, ids, result, a8, a_scale;
-    DeviceSpan kbar_lens, attention_partials, active_experts, active_count;
+    DeviceSpan kbar_lens, attention_partials, active_experts, active_count, slot_hidden;
     std::uint64_t end;
 
-    constexpr explicit V2Workspace(std::uint64_t start) : end(start) {
+    constexpr explicit V2Workspace(std::uint64_t start, bool v3 = false) : end(start) {
         auto alloc = [&](std::uint64_t bytes) {
             const DeviceSpan span{3, end, bytes};
             end = *align_up(end + bytes, kTensorAlignment);
             return span;
         };
         rows = alloc(sizeof(V2Host::rows));
-        allow = alloc(sizeof(V2Host::allow));
-        table = alloc(sizeof(V2Host::table));
-        kbar_ids = alloc(sizeof(V2Host::kbar_ids));
-        kbar_lens = alloc(sizeof(V2Host::kbar_lens));
-        scores = alloc(kMaxPrefillRows * ceil_div(E::kVocabSize, 64) * sizeof(float));
-        ids = alloc(kMaxPrefillRows * ceil_div(E::kVocabSize, 64) * sizeof(I));
-        result = alloc(sizeof(V2Host::result));
+        const U slots = v3 ? kV3BatchSlots : kV2BatchSlots;
+        const U blocks = v3 ? kV3KvBlocks : kV2KvBlocks;
+        allow = v3 ? DeviceSpan{3, kV3AllowMaskOff, kV3AllowMaskEnd - kV3AllowMaskOff}
+                   : alloc(kMaxPrefillRows * (blocks / 32) * sizeof(U));
+        table = v3 ? DeviceSpan{3, kV3BlockTableOff, kV3BlockTableEnd - kV3BlockTableOff}
+                   : alloc(slots * blocks * sizeof(U));
+        kbar_ids = alloc(blocks * sizeof(U));
+        kbar_lens = alloc(blocks * sizeof(U));
+        const U head_rows = v3 ? slots : kMaxPrefillRows;
+        scores = alloc(head_rows * ceil_div(E::kVocabSize, 64) * sizeof(float));
+        ids = alloc(head_rows * ceil_div(E::kVocabSize, 64) * sizeof(I));
+        result = alloc(head_rows * sizeof(I));
         a8 = alloc(kMaxPrefillRows * std::max(E::kDenseIntermediateSize,
                   E::kExpertsPerToken * E::kExpertIntermediateSize + E::kSharedIntermediateSize));
         a_scale = alloc((kJobs + kMaxPrefillRows) * sizeof(float));
-        attention_partials = alloc(kernels::sr_swa_int8_splitk_scratch_bytes(kBatchSlots, kInt8AttentionSplits));
+        attention_partials = alloc(kernels::sr_swa_int8_splitk_scratch_bytes(slots, kAttentionSplits));
         active_experts = alloc(E::kRoutedExperts * sizeof(U));
         active_count = alloc(sizeof(U));
+        slot_hidden = alloc(slots * E::kMainKvRowBytes);
     }
 };
 
 constexpr auto kV2WorkspaceEnd = V2Workspace(LlmWorkspace(kV2P3WorkspaceOff).p3_end).end;
 static_assert(kV2WorkspaceEnd <= kV2PoolCapacities[3] - kV2P3Im2ColReserve);
-static_assert(sizeof(BatchSlotState::image_block_mask) == kV2MaskWords * sizeof(U));
+constexpr auto kV3WorkspaceEnd = V2Workspace(LlmWorkspace(kV3P3WorkspaceOff, true).p3_end, true).end;
+static_assert(kV3WorkspaceEnd <= kV3P3Im2ColOff &&
+              kV3P3Im2ColOff + VisionEncoder::kIm2colBytes <= kV3W4PoolCapacities[3] &&
+              kV3P3Im2ColOff + VisionEncoder::kIm2colBytes <= kV3W2PoolCapacities[3]);
+static_assert(kV3W4K4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W4PoolCapacities[1] &&
+              kV3W4V4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W4PoolCapacities[2] &&
+              kV3W2K4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W2PoolCapacities[1] &&
+              kV3W2V4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W2PoolCapacities[2]);
+static_assert(sizeof(BatchSlotState::image_block_mask) == (kV3KvBlocks / 32) * sizeof(U));
 
 struct V2Slot {
     U generation = 0;
@@ -319,7 +343,7 @@ struct V2Slot {
 };
 
 struct V2BlockOwner {
-    U slot = kBatchSlots;
+    U slot = kV3BatchSlots;
     U generation = 0;
 };
 
@@ -374,18 +398,25 @@ void check_stop(std::stop_token stop) {
 void BatchSlotState::finish_if_done() noexcept {
     if (finished) return;
     const bool ended = terminal(*this, cursor(*this), next_id);
-    truncated = !ended && (output_count >= max_output_tokens || tok_pos >= kV2KvSlots);
+    truncated = !ended && (output_count >= max_output_tokens || tok_pos >= kv_slots);
     finished = ended || truncated;
     if (finished) next_id = -1;
 }
 
 std::uint64_t LlmEngine::p3_workspace_end(const Model& model) {
-    return model.is_v2() ? kV2WorkspaceEnd : LlmWorkspace(model.pool_weight_bytes(PoolId::P3)).p3_end;
+    return model.is_v3() ? kV3WorkspaceEnd : model.is_v2() ? kV2WorkspaceEnd
+        : LlmWorkspace(model.pool_weight_bytes(PoolId::P3)).p3_end;
 }
 
 struct LlmEngine::Impl : LlmWorkspace {
     Runtime& runtime;
     const Model& model;
+    const U batch_slots = model.is_v3() ? kV3BatchSlots : model.is_v2() ? kV2BatchSlots : 1;
+    const U kv_blocks = model.is_v3() ? kV3KvBlocks : model.is_v2() ? kV2KvBlocks : kPhysicalBlocks;
+    const U mask_words = kv_blocks / 32;
+    const auto& host_plane_block_bytes() const noexcept {
+        return model.has_int4_kv() ? kV3HostPlaneBlockBytes : kHostPlaneBlockBytes;
+    }
     std::shared_ptr<const GoldenSink> golden;
     bool needs_drain = false;
     std::bitset<kPhysicalBlocks> used;
@@ -398,45 +429,67 @@ struct LlmEngine::Impl : LlmWorkspace {
     BatchMetadata host;
     DecodeMetadata decode_meta;
     SpliceSlots source_slots{}, target_slots{};
-    std::array<U, kV2KvBlocks> first_image{}, last_image{};
+    std::array<U, kV3KvBlocks> first_image{}, last_image{};
     U changed_count = 0;
     V2Workspace v2;
     std::unique_ptr<V2Host> v2_host;
-    std::bitset<kBatchSlots> slot_table_dirty;
-    std::array<U, kV2KvBlocks> block_lengths{};
+    std::bitset<kV3BatchSlots> slot_table_dirty;
+    std::array<U, kV3KvBlocks> block_lengths{};
     StagingBuffer pinned;
     StagingBuffer out_staging_;
     const U workspace_gen_ = next_workspace_gen();
     bool forward_staging_busy = false;
     bool rebuild_staging_busy = false;
     DeviceSpan key_scale{}, value_scale{};
-    std::array<V2Slot, kBatchSlots> slots{};
-    std::array<V2BlockOwner, kV2KvBlocks> owners{};
+    std::array<V2Slot, kV3BatchSlots> slots{};
+    std::array<V2BlockOwner, kV3KvBlocks> owners{};
     std::vector<U> free_blocks;
     NumericBackend backend = NumericBackend::W4A16;
     bool use_command_buffer = true;
     I v2_last_id = -1;
 
     Impl(Runtime& rt, const Model& m)
-        : LlmWorkspace(m.is_v2() ? kV2P3WorkspaceOff : m.pool_weight_bytes(PoolId::P3)),
-          runtime(rt), model(m), v2(p3_end) {
-        if (model.is_v2()) {
-            key_cache = {1, kV2K8Off, kV2K8End - kV2K8Off};
-            value_cache = {2, kV2V8Off, kV2V8End - kV2V8Off};
-            key_scale = {1, kV2KScaleOff, kV2KScaleEnd - kV2KScaleOff};
-            value_scale = {2, kV2VScaleOff, kV2VScaleEnd - kV2VScaleOff};
-            index_cache = {3, kV2IndexKOff, kV2IndexKEnd - kV2IndexKOff};
-            kbar_cache = {3, kV2KBarOff, kV2KBarEnd - kV2KBarOff};
-            if (runtime.pool(3).byte_size < kV2P3Im2ColReserve + v2.end ||
-                runtime.pool(1).byte_size < kV2KScaleEnd || runtime.pool(2).byte_size < kV2VScaleEnd) {
-                throw std::runtime_error("static pools do not fit the v2 LLM workspace");
+        : LlmWorkspace(m.is_v3() ? kV3P3WorkspaceOff :
+                           m.is_v2() ? kV2P3WorkspaceOff : m.pool_weight_bytes(PoolId::P3), m.is_v3()),
+          runtime(rt), model(m), v2(p3_end, m.is_v3()) {
+        if (model.has_batched_kv()) {
+            if (model.has_int4_kv()) {
+                const bool w2 = model.moe_bits() == 2;
+                key_cache = {1, w2 ? kV3W2K4Off : kV3W4K4Off, kV3K4PlaneBytes};
+                value_cache = {2, w2 ? kV3W2V4Off : kV3W4V4Off, kV3K4PlaneBytes};
+                key_scale = {1, w2 ? kV3W2KScaleOff : kV3W4KScaleOff, kV3KvScalePlaneBytes};
+                value_scale = {2, w2 ? kV3W2VScaleOff : kV3W4VScaleOff, kV3KvScalePlaneBytes};
+                index_cache = {3, kV3IndexKOff, kV3IndexKEnd - kV3IndexKOff};
+                kbar_cache = {3, kV3KBarOff, kV3KBarEnd - kV3KBarOff};
+                if (model.pool_weight_bytes(PoolId::P1) != key_cache.byte_offset ||
+                    model.pool_weight_bytes(PoolId::P2) != value_cache.byte_offset ||
+                    model.pool_weight_bytes(PoolId::P3) != index_cache.byte_offset ||
+                    key_cache.byte_offset + key_cache.byte_size != key_scale.byte_offset ||
+                    value_cache.byte_offset + value_cache.byte_size != value_scale.byte_offset ||
+                    v2.end > kV3P3Im2ColOff || runtime.pool(3).byte_size < kV3P3Im2ColOff + kV3P3Im2ColReserve) {
+                    throw std::runtime_error("static pools do not match the v3 LLM layout");
+                }
+            } else {
+                key_cache = {1, kV2K8Off, kV2K8End - kV2K8Off};
+                value_cache = {2, kV2V8Off, kV2V8End - kV2V8Off};
+                key_scale = {1, kV2KScaleOff, kV2KScaleEnd - kV2KScaleOff};
+                value_scale = {2, kV2VScaleOff, kV2VScaleEnd - kV2VScaleOff};
+                index_cache = {3, kV2IndexKOff, kV2IndexKEnd - kV2IndexKOff};
+                kbar_cache = {3, kV2KBarOff, kV2KBarEnd - kV2KBarOff};
+                if (runtime.pool(3).byte_size < kV2P3Im2ColReserve + v2.end) {
+                    throw std::runtime_error("static pools do not fit the v2 LLM workspace");
+                }
+            }
+            if (runtime.pool(1).byte_size < key_scale.byte_offset + key_scale.byte_size ||
+                runtime.pool(2).byte_size < value_scale.byte_offset + value_scale.byte_size) {
+                throw std::runtime_error("static pools do not fit the quantized KV workspace");
             }
             v2_host = std::make_unique<V2Host>();
             for (auto& row : v2_host->table) {
                 row.fill(kNoBlock);
             }
-            free_blocks.reserve(kV2KvBlocks);
-            for (U i = kV2KvBlocks; i != 0; --i) {
+            free_blocks.reserve(kv_blocks);
+            for (U i = kv_blocks; i != 0; --i) {
                 free_blocks.push_back(i - 1);
             }
         } else {
@@ -460,7 +513,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         }
         final_norm = model.tensor("model.norm.weight");
         head = model.tensor("lm_head.weight");
-        if (!model.is_v2()) {
+        if (!model.has_batched_kv()) {
             std::array<std::uint64_t, 1> head_offsets{head.byte_offset};
             upload(head_offset, std::span{head_offsets});
         }
@@ -500,7 +553,7 @@ struct LlmEngine::Impl : LlmWorkspace {
                 }
             }
         }
-        if (model.is_v2()) {
+        if (model.has_batched_kv()) {
             pinned = runtime.allocate_pinned_staging(kEmbedStagingBytes + sizeof(V2Host) +
                                                       sizeof(V2Host::kbar_ids) + sizeof(V2Host::kbar_lens));
             if (runtime.actual_backend() == BackendKind::LevelZero) {
@@ -558,14 +611,14 @@ struct LlmEngine::Impl : LlmWorkspace {
         return subspan(s, layer * bytes, bytes);
     }
 
-    void require_v2() const {
-        if (!model.is_v2()) {
-            throw std::logic_error("batched LLM operations require a v2 model");
+    void require_batch() const {
+        if (!model.has_batched_kv()) {
+            throw std::logic_error("batched LLM operations require a v2 or v3 model");
         }
     }
 
     U acquire_slot(const WindowState* window = nullptr) {
-        for (U id = 0; id < slots.size(); ++id) {
+        for (U id = 0; id < batch_slots; ++id) {
             auto& slot = slots[id];
             if (!slot.active) {
                 if (++slot.generation == 0) {
@@ -579,12 +632,12 @@ struct LlmEngine::Impl : LlmWorkspace {
                 return id;
             }
         }
-        throw std::length_error("all v2 KV slots are occupied");
+        throw std::length_error("all batch slots are occupied");
     }
 
     V2Slot& live_slot(const BatchSlotState& state) {
-        require_v2();
-        if (state.slot_id >= slots.size() || !slots[state.slot_id].active ||
+        require_batch();
+        if (state.slot_id >= batch_slots || !slots[state.slot_id].active ||
             slots[state.slot_id].window || slots[state.slot_id].generation != state.generation) {
             throw std::invalid_argument("stale batch slot");
         }
@@ -599,7 +652,7 @@ struct LlmEngine::Impl : LlmWorkspace {
 
     void require_blocks(U count) const {
         if (count > free_blocks.size()) {
-            throw std::length_error("not enough free v2 KV blocks");
+            throw std::length_error("not enough free KV blocks");
         }
     }
 
@@ -622,7 +675,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         const U block = v2_host->table[slot][index];
         const auto owner = owners[block];
         if (owner.slot != slot || owner.generation != slots[slot].generation) {
-            throw std::logic_error("v2 KV block owner mismatch");
+            throw std::logic_error("KV block owner mismatch");
         }
         owners[block] = {};
         free_blocks.push_back(block);
@@ -662,9 +715,9 @@ struct LlmEngine::Impl : LlmWorkspace {
 
     void stage_table() {
         if (slot_table_dirty.none()) return;
-        for (U slot = 0; slot < kBatchSlots; ++slot) {
+        for (U slot = 0; slot < batch_slots; ++slot) {
             if (!slot_table_dirty.test(slot)) continue;
-            const auto row = std::as_bytes(std::span{v2_host->table[slot]});
+            const auto row = std::as_bytes(std::span{v2_host->table[slot]}.first(kv_blocks));
             const auto offset = slot * row.size_bytes();
             const auto staging_offset = kEmbedStagingBytes + offsetof(V2Host, table) + offset;
             fill_staging(staging_offset, row);
@@ -696,7 +749,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         const bool need_event = wait && runtime.actual_backend() == BackendKind::OpenCL;
         Event complete;
         for (U layer = 0; layer < kLayers; ++layer) {
-            complete = kernels::kbar_update_blocks_int8(runtime, plane(index_cache, layer), plane(kbar_cache, layer),
+            complete = (model.has_int4_kv() ? kernels::kbar_update_blocks_v3 : kernels::kbar_update_blocks_int8)(runtime, plane(index_cache, layer), plane(kbar_cache, layer),
                 weights[layer].cls, v2.kbar_ids, v2.kbar_lens, blocks.size(),
                 std::span<const Event>{&complete, complete ? 1U : 0U}, need_event);
         }
@@ -718,7 +771,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         };
         for (std::size_t i = 0; i < planes.size(); ++i) {
             const auto& [cache, host_cache] = planes[i];
-            const auto block_bytes = kHostPlaneBlockBytes[i];
+            const auto block_bytes = host_plane_block_bytes()[i];
             if (!restore) {
                 host_cache->resize(kLayers * blocks.size() * block_bytes);
             }
@@ -751,8 +804,8 @@ struct LlmEngine::Impl : LlmWorkspace {
 
     template<class Preferred>
     void allow_blocks(U row, U pos, U page, Preferred preferred) {
-        auto& mask = v2_host->allow[row];
-        mask.fill(0);
+        auto mask = std::span{v2_host->allow}.subspan(row * mask_words, mask_words);
+        std::ranges::fill(mask, 0);
         const U qblock = pos / kBlockSize;
         if (qblock < 4) {
             return;
@@ -814,16 +867,32 @@ struct LlmEngine::Impl : LlmWorkspace {
         slot.finish_if_done();
     }
 
-    void v2_head(DeviceSpan input, U rows) {
+    DeviceSpan hidden_row(DeviceSpan buffer, U row) const {
+        return subspan(buffer, std::uint64_t{row} * kMainKvRowBytes, kMainKvRowBytes);
+    }
+
+    void save_slot_hidden(U slot, U row) {
+        runtime.enqueue_copy_buffer(hidden_row(x, row), hidden_row(v2.slot_hidden, slot), kMainKvRowBytes);
+        needs_drain = true;
+    }
+
+    void normalize_head(DeviceSpan input, U rows) {
         if (backend == NumericBackend::W4A8) {
             kernels::rms_norm_quantize_i8_batched(runtime, input, final_norm, n, v2.a8, v2.a_scale,
                 rows, kHiddenSize, 1e-6f);
-            kernels::w4a8_batched_lm_head_argmax(runtime, v2.a8, v2.a_scale, head, v2.result, rows, kVocabSize,
-                kHiddenSize, v2.scores, v2.ids);
         } else {
             kernels::rms_norm_batched(runtime, input, final_norm, n, rows, kHiddenSize, 1e-6f);
-            kernels::w4_batched_lm_head_argmax(runtime, n, head, v2.result, rows, kVocabSize, kHiddenSize,
-                v2.scores, v2.ids);
+        }
+    }
+
+    void v2_head(DeviceSpan input, U rows) {
+        normalize_head(input, rows);
+        if (backend == NumericBackend::W4A8) {
+            (model.has_soa_weights() ? kernels::w4a8_soa_batched_lm_head_argmax : kernels::w4a8_batched_lm_head_argmax)(
+                runtime, v2.a8, v2.a_scale, head, v2.result, rows, kVocabSize, kHiddenSize, v2.scores, v2.ids);
+        } else {
+            (model.has_soa_weights() ? kernels::w4_soa_batched_lm_head_argmax : kernels::w4_batched_lm_head_argmax)(
+                runtime, n, head, v2.result, rows, kVocabSize, kHiddenSize, v2.scores, v2.ids);
         }
     }
 
@@ -846,8 +915,22 @@ struct LlmEngine::Impl : LlmWorkspace {
         return checked_v2_ids(result, allow_empty);
     }
 
-    void emit_v2_layers(U rows, U block_count) {
+    void emit_v2_layers(U rows, U block_count, bool prefill) {
         const bool w4a8 = backend == NumericBackend::W4A8;
+        const bool soa = model.has_soa_weights();
+        const bool w2 = model.moe_bits() == 2;
+        const bool kv4 = model.has_int4_kv();
+        const bool wide = rows > 8;
+        const auto a8_add = wide
+            ? (soa ? kernels::w4a8_soa_batched_xmx_add_wide : kernels::w4a8_batched_xmx_add_wide)
+            : (soa ? kernels::w4a8_soa_batched_xmx_add : kernels::w4a8_batched_xmx_add);
+        const auto a8_gemm = wide
+            ? (soa ? kernels::w4a8_soa_batched_xmx_wide : kernels::w4a8_batched_xmx_wide)
+            : (soa ? kernels::w4a8_soa_batched_xmx : kernels::w4a8_batched_xmx);
+        const auto a8_gateup = wide
+            ? (soa ? kernels::w4a8_soa_fused_gateup_swiglu_wide : kernels::w4a8_fused_gateup_swiglu_wide)
+            : (soa ? kernels::w4a8_soa_fused_gateup_swiglu_batched : kernels::w4a8_fused_gateup_swiglu_batched);
+        const auto a16_add = soa ? kernels::w4_soa_batched_xmx_add : kernels::w4_batched_xmx_add;
         const auto normalize = [&](DeviceSpan weight) {
             if (w4a8) {
                 kernels::rms_norm_quantize_i8_batched(runtime, x, weight, n, v2.a8, v2.a_scale,
@@ -866,46 +949,46 @@ struct LlmEngine::Impl : LlmWorkspace {
             const auto index = plane(index_cache, layer), kbar = plane(kbar_cache, layer);
             normalize(w.norm1);
             if (w4a8) {
-                kernels::w4a8_fused_qkv_dash_batched(runtime, v2.a8, v2.a_scale, n, w.query, w.key, w.value,
+                (soa ? kernels::w4a8_soa_fused_qkv_dash_batched : kernels::w4a8_fused_qkv_dash_batched)(runtime, v2.a8, v2.a_scale, n, w.query, w.key, w.value,
                     w.index_query, w.index_key, q, k, v, query_float, small, rows, kHiddenSize);
             } else {
-                kernels::w4_fused_qkv_dash_batched(runtime, n, w.query, w.key, w.value,
+                (soa ? kernels::w4_soa_fused_qkv_dash_batched : kernels::w4_fused_qkv_dash_batched)(runtime, n, w.query, w.key, w.value,
                     w.index_query, w.index_key, q, k, v, query_float, small, rows, kHiddenSize);
             }
-            kernels::dash_kv_fused_int8(runtime, q, k, v, query_float, small, w.query_norm, w.key_norm,
+            (kv4 ? kernels::dash_kv_fused_int4 : kernels::dash_kv_fused_int8)(runtime, q, k, v, query_float, small, w.query_norm, w.key_norm,
                 projection, index_float, keys, values, ks, vs, index, v2.table, v2.rows, rows, 1e-6f);
-            kernels::kbar_update_blocks_int8(runtime, index, kbar, w.cls, v2.kbar_ids, v2.kbar_lens, block_count);
-            kernels::dash_route_batched(runtime, index_float, kbar, v2.table, v2.allow, v2.rows,
+            (kv4 ? kernels::kbar_update_blocks_v3 : kernels::kbar_update_blocks_int8)(runtime, index, kbar, w.cls, v2.kbar_ids, v2.kbar_lens, block_count, {}, false);
+            (kv4 ? kernels::dash_route_batched_v3 : kernels::dash_route_batched)(runtime, index_float, kbar, v2.table, v2.allow, v2.rows,
                 route_ids, route_bias, rows);
-            if (use_int8_attention_splitk(rows)) {
-                kernels::sr_swa_int8_splitk(runtime, projection, keys, values, ks, vs, v2.table,
-                    route_ids, route_bias, v2.rows, v2.attention_partials, rows, kInt8AttentionSplits);
-                kernels::sr_swa_int8_reduce(runtime, v2.attention_partials, attention, rows, kInt8AttentionSplits);
+            if (kv4 ? !prefill && rows <= kV3BatchSlots : use_int8_attention_splitk(rows)) {
+                (kv4 ? kernels::sr_swa_int4_splitk : kernels::sr_swa_int8_splitk)(runtime, projection, keys, values, ks, vs, v2.table,
+                    route_ids, route_bias, v2.rows, v2.attention_partials, rows, kAttentionSplits);
+                kernels::sr_swa_int8_reduce(runtime, v2.attention_partials, attention, rows, kAttentionSplits);
             } else {
-                kernels::sr_swa_int8_batched_decode(runtime, projection, keys, values, ks, vs, v2.table,
+                (kv4 ? kernels::sr_swa_int4_batched_decode : kernels::sr_swa_int8_batched_decode)(runtime, projection, keys, values, ks, vs, v2.table,
                     route_ids, route_bias, v2.rows, attention, rows);
             }
             if (w4a8) {
                 kernels::quantize_rows_i8(runtime, attention, v2.a8, v2.a_scale, rows, kHiddenSize);
-                kernels::w4a8_batched_xmx_add(runtime, v2.a8, v2.a_scale, w.out, x, rows, kHiddenSize, kHiddenSize);
+                a8_add(runtime, v2.a8, v2.a_scale, w.out, x, rows, kHiddenSize, kHiddenSize);
             } else {
-                kernels::w4_batched_xmx_add(runtime, attention, w.out, x, rows, kHiddenSize, kHiddenSize);
+                a16_add(runtime, attention, w.out, x, rows, kHiddenSize, kHiddenSize);
             }
             normalize(w.norm2);
             const U width = layer ? kSharedIntermediateSize : kDenseIntermediateSize;
             if (w4a8) {
-                kernels::w4a8_fused_gateup_swiglu_batched(runtime, v2.a8, v2.a_scale, w.dense.gate, w.dense.up,
+                a8_gateup(runtime, v2.a8, v2.a_scale, w.dense.gate, w.dense.up,
                     gate, rows, width, kHiddenSize);
             } else {
-                kernels::w4_fused_gateup_swiglu_batched(runtime, n, w.dense.gate, w.dense.up,
+                (soa ? kernels::w4_soa_fused_gateup_swiglu_batched : kernels::w4_fused_gateup_swiglu_batched)(runtime, n, w.dense.gate, w.dense.up,
                     gate, rows, width, kHiddenSize);
             }
             if (!layer) {
                 if (w4a8) {
                     kernels::quantize_rows_i8(runtime, gate, v2.a8, v2.a_scale, rows, width);
-                    kernels::w4a8_batched_xmx_add(runtime, v2.a8, v2.a_scale, w.dense.down, x, rows, kHiddenSize, width);
+                    a8_add(runtime, v2.a8, v2.a_scale, w.dense.down, x, rows, kHiddenSize, width);
                 } else {
-                    kernels::w4_batched_xmx_add(runtime, gate, w.dense.down, x, rows, kHiddenSize, width);
+                    a16_add(runtime, gate, w.dense.down, x, rows, kHiddenSize, width);
                 }
                 continue;
             }
@@ -917,7 +1000,8 @@ struct LlmEngine::Impl : LlmWorkspace {
             const DeviceSpan pool{pool_id, 0, runtime.pool(pool_id).byte_size};
             const auto& [gate_offsets, up_offsets, down_offsets] = expert_offsets[layer];
             if (w4a8) {
-                kernels::w4a8_moe_compact_gateup_swiglu(runtime, v2.a8, v2.a_scale, pool, gate_offsets, up_offsets,
+                (w2 ? kernels::w2a8_soa_moe_compact_gateup_swiglu
+                    : soa ? kernels::w4a8_soa_moe_compact_gateup_swiglu : kernels::w4a8_moe_compact_gateup_swiglu)(runtime, v2.a8, v2.a_scale, pool, gate_offsets, up_offsets,
                     offsets, src, v2.active_experts, v2.active_count, moe_gate, rows, kExpertIntermediateSize, kHiddenSize);
                 const U jobs = rows * kExpertsPerToken;
                 const auto routed_a8 = subspan(v2.a8, 0, jobs * kExpertIntermediateSize);
@@ -926,15 +1010,18 @@ struct LlmEngine::Impl : LlmWorkspace {
                 const auto shared_scale = subspan(v2.a_scale, routed_scale.byte_size, rows * sizeof(float));
                 kernels::quantize_dual_rows_i8(runtime, gate, shared_a8, shared_scale, rows, width,
                     moe_gate, routed_a8, routed_scale, jobs, kExpertIntermediateSize);
-                kernels::w4a8_moe_compact_batched_xmx(runtime, routed_a8, routed_scale, pool, down_offsets, offsets, src,
+                (w2 ? kernels::w2a8_soa_moe_compact_batched_xmx
+                    : soa ? kernels::w4a8_soa_moe_compact_batched_xmx : kernels::w4a8_moe_compact_batched_xmx)(runtime, routed_a8, routed_scale, pool, down_offsets, offsets, src,
                     v2.active_experts, v2.active_count, routed, rows, kHiddenSize, kExpertIntermediateSize, 1);
-                kernels::w4a8_batched_xmx(runtime, shared_a8, shared_scale, w.dense.down, shared, rows, kHiddenSize, width);
+                a8_gemm(runtime, shared_a8, shared_scale, w.dense.down, shared, rows, kHiddenSize, width);
             } else {
-                kernels::w4_moe_compact_gateup_swiglu(runtime, n, pool, gate_offsets, up_offsets, offsets, src,
+                (w2 ? kernels::w2_soa_moe_compact_gateup_swiglu
+                    : soa ? kernels::w4_soa_moe_compact_gateup_swiglu : kernels::w4_moe_compact_gateup_swiglu)(runtime, n, pool, gate_offsets, up_offsets, offsets, src,
                     v2.active_experts, v2.active_count, moe_gate, rows, kExpertIntermediateSize, kHiddenSize);
-                kernels::w4_moe_compact_batched_xmx(runtime, moe_gate, pool, down_offsets, offsets, src,
+                (w2 ? kernels::w2_soa_moe_compact_batched_xmx
+                    : soa ? kernels::w4_soa_moe_compact_batched_xmx : kernels::w4_moe_compact_batched_xmx)(runtime, moe_gate, pool, down_offsets, offsets, src,
                     v2.active_experts, v2.active_count, routed, rows, kHiddenSize, kExpertIntermediateSize, 1);
-                kernels::w4_batched_xmx(runtime, gate, w.dense.down, shared, rows, kHiddenSize, width);
+                (soa ? kernels::w4_soa_batched_xmx : kernels::w4_batched_xmx)(runtime, gate, w.dense.down, shared, rows, kHiddenSize, width);
             }
             kernels::moe_merge_add_residual_batched(runtime, routed, shared, remap, probs, x, rows, kHiddenSize);
         }
@@ -950,7 +1037,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         needs_drain = forward_staging_busy = true;
         auto& host2 = *v2_host;
         auto* embed = static_cast<std::byte*>(pinned.host_ptr);
-        std::bitset<kV2KvBlocks> seen;
+        std::bitset<kV3KvBlocks> seen;
         U changed = 0;
         for (U i = 0; i < rows; ++i) {
             const auto embedding_row = model.embedding_row(static_cast<U>(tokens[i]));
@@ -965,7 +1052,8 @@ struct LlmEngine::Impl : LlmWorkspace {
                 block_lengths[block] = std::max(block_lengths[block], r.qpos % kBlockSize + 1);
             }
         }
-        const bool graph = use_command_buffer && !prefill && rows <= kBatchSlots && runtime.supports_command_buffer();
+        const bool graph = use_command_buffer && !golden && !prefill && rows <= batch_slots &&
+            std::ranges::find(kGraphRows, rows) != kGraphRows.end() && runtime.supports_command_buffer();
         const auto runtime_backend = runtime.actual_backend();
         const bool end_to_end = graph && runtime_backend == BackendKind::LevelZero;
         const U block_count = graph ? rows : changed;
@@ -974,7 +1062,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         constexpr auto ids_offset = kEmbedStagingBytes + offsetof(V2Host, kbar_ids);
         constexpr auto lens_offset = kEmbedStagingBytes + offsetof(V2Host, kbar_lens);
         const auto row_bytes = std::as_bytes(std::span{host2.rows}.first(rows));
-        const auto mask_bytes = std::as_bytes(std::span{host2.allow}.first(rows));
+        const auto mask_bytes = std::as_bytes(std::span{host2.allow}.first(rows * mask_words));
         fill_staging(rows_offset, row_bytes);
         fill_staging(allow_offset, mask_bytes);
         std::fill(host2.kbar_ids.begin() + changed, host2.kbar_ids.begin() + block_count, kNoBlock);
@@ -994,7 +1082,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         };
         const U head_rows = prefill ? 1 : rows;
         const auto emit = [&] {
-            emit_v2_layers(rows, block_count);
+            emit_v2_layers(rows, block_count, prefill);
             if (produce_logits) {
                 v2_head(prefill ? subspan(x, std::uint64_t{rows - 1} * kMainKvRowBytes, kMainKvRowBytes) : x,
                         head_rows);
@@ -1040,7 +1128,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         const U blocks = ceil_div(count, kBlockSize);
         window.block_map.reserve(blocks);
         window.output_ids.reserve(max_new_tokens);
-        if (model.is_v2()) {
+        if (model.has_batched_kv()) {
             require_blocks(blocks);
             claim_blocks(acquire_slot(&window), window.block_map, blocks);
             return;
@@ -1070,13 +1158,13 @@ struct LlmEngine::Impl : LlmWorkspace {
     }
 
     U splice_position(const WindowState& src, U logical) const {
-        return model.is_v2() ? logical : physical_slot(src, logical);
+        return model.has_batched_kv() ? logical : physical_slot(src, logical);
     }
 
     void splice(const WindowState& src, WindowState& dst, U count) {
-        if (model.is_v2()) {
+        if (model.has_batched_kv()) {
             const U from = strict_slot(src), to = strict_slot(dst);
-            if (from >= kBatchSlots || to >= kBatchSlots) {
+            if (from >= batch_slots || to >= batch_slots) {
                 throw std::invalid_argument("KV splice requires two active windows");
             }
             if (forward_staging_busy) drain();
@@ -1089,7 +1177,7 @@ struct LlmEngine::Impl : LlmWorkspace {
                     while (end < count && source_slots[end] == source_slots[end - 1] + 1) {
                         ++end;
                     }
-                    kernels::copy_splice_int8_kv(runtime, plane(key_cache, layer), plane(value_cache, layer),
+                    (model.has_int4_kv() ? kernels::copy_splice_int4_kv : kernels::copy_splice_int8_kv)(runtime, plane(key_cache, layer), plane(value_cache, layer),
                         plane(key_scale, layer), plane(value_scale, layer), plane(index_cache, layer),
                         v2.table, v2.table, from, to, source_slots[i], dst.token_count + i, end - i);
                     i = end;
@@ -1157,9 +1245,9 @@ struct LlmEngine::Impl : LlmWorkspace {
                           bool prefill, U blocks) {
         const U begin = window.token_count;
         const U words = ceil_div(blocks, 32);
-        const bool batch = model.is_v2();
+        const bool batch = model.has_batched_kv();
         const U v2_slot = batch ? strict_slot(window) : 0;
-        if (v2_slot >= kBatchSlots) {
+        if (v2_slot >= batch_slots) {
             throw std::invalid_argument("KV coordinates require an active window");
         }
         for (U j = 0; j < ids.size(); ++j) {
@@ -1349,7 +1437,7 @@ struct LlmEngine::Impl : LlmWorkspace {
         const U rows = ids.size();
         const U end = window.token_count + rows;
         feed_coordinates(window, ids, rope_base, image_end, prefill, blocks);
-        if (model.is_v2()) {
+        if (model.has_batched_kv()) {
             std::vector<ImageCopy> images;
             if (prefill) {
                 prefill_images(window, window.token_count, rows, vision, retained, [&](DeviceSpan src, U row, U) {
@@ -1439,7 +1527,7 @@ struct LlmEngine::Impl : LlmWorkspace {
     }
 
     I next_token(U last_row, U qpos, bool decode) {
-        if (model.is_v2()) {
+        if (model.has_batched_kv()) {
             return v2_last_id;
         }
         norm(subspan(x, std::uint64_t{last_row} * kMainKvRowBytes, kMainKvRowBytes), final_norm,
@@ -1492,7 +1580,7 @@ std::int32_t LlmEngine::prefill(WindowState& window, std::span<const I> prompt,
                                 std::span<const VisionOutput> vision, U max_new_tokens, std::stop_token stop,
                                 const WindowState* previous, const std::function<void()>& encode_lookahead) {
     auto& s = *impl_;
-    if (!window.block_map.empty() || prompt.empty() || prompt.size() > kPhysicalSlots ||
+    if (!window.block_map.empty() || prompt.empty() || prompt.size() > max_kv_slots() ||
         prompt.front() != Tokenizer::kBosId || vision.empty() || !max_new_tokens) {
         throw std::invalid_argument("expected an empty window and a page2d prompt");
     }
@@ -1622,9 +1710,9 @@ std::int32_t LlmEngine::decode(WindowState& window, I token, std::stop_token sto
 
 void LlmEngine::release(WindowState& window) {
     auto& s = *impl_;
-    if (s.model.is_v2()) {
+    if (s.model.has_batched_kv()) {
         const U id = s.strict_slot(window);
-        if (id < kBatchSlots) {
+        if (id < s.batch_slots) {
             s.drain();
             s.trim_blocks(id, window.block_map, 0);
             s.slots[id].window = nullptr;
@@ -1664,25 +1752,44 @@ bool LlmEngine::command_buffer_enabled() const noexcept {
 }
 
 U LlmEngine::total_kv_blocks() const noexcept {
-    return impl_->model.is_v2() ? kV2KvBlocks : kPhysicalBlocks;
+    return impl_->kv_blocks;
+}
+
+U LlmEngine::max_batch_slots() const noexcept {
+    return impl_->batch_slots;
+}
+
+U LlmEngine::max_kv_slots() const noexcept {
+    return total_kv_blocks() * kBlockSize;
+}
+
+bool LlmEngine::is_v3() const noexcept {
+    return impl_->model.is_v3();
 }
 
 std::uint64_t LlmEngine::slot_host_eviction_bytes(U max_tokens) const noexcept {
-    const auto blocks = ceil_div(std::min(max_tokens, kV2KvSlots), kBlockSize);
+    const auto blocks = ceil_div(std::min(max_tokens, max_kv_slots()), kBlockSize);
     std::uint64_t bytes = 0;
-    for (const auto block_bytes : kHostPlaneBlockBytes) bytes += std::uint64_t{kLayers} * blocks * block_bytes;
+    for (const auto block_bytes : impl_->host_plane_block_bytes()) bytes += std::uint64_t{kLayers} * blocks * block_bytes;
     return bytes;
 }
 
 U LlmEngine::free_kv_blocks() const noexcept {
-    return impl_->model.is_v2() ? impl_->free_blocks.size() : kPhysicalBlocks - impl_->used.count();
+    return impl_->model.has_batched_kv() ? impl_->free_blocks.size() : kPhysicalBlocks - impl_->used.count();
 }
 
 DeviceSpan LlmEngine::vision_batch_slot_span(U slot_index, std::size_t bytes) const {
-    impl_->require_v2();
-    const auto offset = (slot_index ? slot_index - 1 : kBatchSlots - 1) * kGlobalVisionBytes;
+    impl_->require_batch();
+    if (is_v3()) {
+        if (slot_index >= kV3BatchSlots ||
+            bytes > (slot_index ? kGlobalVisionBytes : kV3P0VisionOutEnd - kV3P0VisionOutOff)) {
+            throw std::out_of_range("vision output exceeds the v3 P0 batch reserve");
+        }
+        return {0, kV3P0VisionOutOff + slot_index * kGlobalVisionBytes, bytes};
+    }
+    const auto offset = (slot_index ? slot_index - 1 : kV2BatchSlots - 1) * kGlobalVisionBytes;
     const auto capacity = slot_index ? kGlobalVisionBytes : kV2P0VisionOutReserve - offset;
-    if (slot_index >= kBatchSlots || bytes > capacity) {
+    if (slot_index >= kV2BatchSlots || bytes > capacity) {
         throw std::out_of_range("vision output exceeds the v2 P0 batch reserve");
     }
     return {0, kV2PoolCapacities[0] - kV2P0VisionOutReserve + offset, bytes};
@@ -1690,7 +1797,7 @@ DeviceSpan LlmEngine::vision_batch_slot_span(U slot_index, std::size_t bytes) co
 
 BatchSlotState LlmEngine::allocate_batch_slot(std::uint64_t document_id, U page_id, U max_output_tokens) {
     auto& s = *impl_;
-    s.require_v2();
+    s.require_batch();
     if (!max_output_tokens) {
         throw std::invalid_argument("a batch slot requires an output token budget");
     }
@@ -1698,6 +1805,7 @@ BatchSlotState LlmEngine::allocate_batch_slot(std::uint64_t document_id, U page_
     slot.document_id = document_id;
     slot.page_id = page_id;
     slot.max_output_tokens = max_output_tokens;
+    slot.kv_slots = max_kv_slots();
     slot.slot_id = s.acquire_slot();
     slot.generation = s.slots[slot.slot_id].generation;
     return slot;
@@ -1789,154 +1897,210 @@ void LlmEngine::prefill_batch_slot(BatchSlotState& slot, std::span<const I> toke
 }
 
 void LlmEngine::prefill_batch_slots(std::span<const PrefillSlotRequest> requests, std::stop_token stop) {
-    auto& s = *impl_;
-    s.require_v2();
-    if (requests.size() > kBatchSlots) {
-        throw std::invalid_argument("too many v2 prefill slots");
+    if (requests.size() > max_batch_slots()) {
+        throw std::invalid_argument("too many prefill slots");
     }
-    check_stop(stop);
-    std::bitset<kBatchSlots> seen;
-    U required = 0;
-    for (const auto& request : requests) {
-        const auto tokens = request.token_ids.size();
-        const auto image_bytes = std::uint64_t{request.image_token_count} * kMainKvRowBytes;
-        if (!request.slot) {
-            throw std::invalid_argument("missing v2 prefill slot");
-        }
-        const auto& slot = *request.slot;
-        s.live_slot(slot);
-        if (seen.test(slot.slot_id) || slot.swapped_out || slot.finished || slot.tok_pos || !tokens ||
-            tokens > kV2KvSlots || request.rope_tok.size() != tokens || request.rope_page.size() != tokens ||
-            request.image_token_offset > tokens || request.image_token_count > tokens - request.image_token_offset ||
-            (request.image_token_count && (request.vision_tokens.pool != 0 ||
-                                           request.vision_tokens.byte_size < image_bytes)) ||
-            std::ranges::any_of(request.token_ids, [](I id) { return id < 0 || id >= static_cast<I>(kVocabSize); })) {
-            throw std::invalid_argument("invalid v2 batch prompt, coordinates or vision span");
-        }
-        seen.set(slot.slot_id);
-        required += ceil_div(tokens, kBlockSize);
-    }
-    s.require_blocks(required);
-
-    std::array<U, kBatchSlots> page_counts{};
-    std::array<I, kBatchSlots> next_ids{};
+    std::array<PrefillCursor, kV3BatchSlots> storage{};
+    auto cursors = std::span{storage}.first(requests.size());
+    std::ranges::transform(requests, cursors.begin(), [](const auto& request) { return PrefillCursor{request}; });
     try {
-        for (U i = 0; i < requests.size(); ++i) {
-            const auto& request = requests[i];
-            auto& slot = *request.slot;
-            auto& owner = s.slots[slot.slot_id];
-            const U tokens = request.token_ids.size();
-            const U blocks = ceil_div(tokens, kBlockSize);
-            const U pages = std::max<U>(1, std::ranges::count(request.token_ids, Tokenizer::kPageId));
-            page_counts[i] = pages;
-            slot.physical_blocks.reserve(blocks);
-            owner.image_pages.assign(blocks, {kNoPage, 0});
-            owner.page_tokens.assign(pages + 1, 0);
-            slot.block_page_id.assign(blocks, kNoPage);
-            slot.image_block_mask.fill(0);
-            const auto first_page = std::ranges::find(request.token_ids, Tokenizer::kPageId);
-            owner.rope_base = first_page != request.token_ids.end() &&
-                request.rope_page[first_page - request.token_ids.begin()]
-                ? request.rope_page[first_page - request.token_ids.begin()] - 1 : 0;
-            const U image_end = request.image_token_offset + request.image_token_count;
-            for (U pos = 0; pos < tokens; ++pos) {
-                const U page = request.rope_page[pos];
-                if (page > owner.rope_base && page - owner.rope_base <= pages) {
-                    auto& count = owner.page_tokens[page - owner.rope_base];
-                    count = std::max(count, request.rope_tok[pos] + 1);
-                }
-                if (pos >= request.image_token_offset && pos < image_end) {
-                    const U b = pos / kBlockSize;
-                    auto& [first, last] = owner.image_pages[b];
-                    first = std::min(first, page);
-                    last = std::max(last, page);
-                    slot.image_block_mask[b / 32] |= 1U << (b % 32);
-                    slot.block_page_id[b] = first;
-                }
-            }
-            s.claim_blocks(slot.slot_id, slot.physical_blocks, blocks);
-        }
-
-        std::array<I, kMaxPrefillRows> tokens;
-        for (U i = 0, begin = 0; i < requests.size();) {
-            check_stop(stop);
-            const U first_request = i;
-            U rows = 0, image_count = 0, completed = 0;
-            std::array<ImageCopy, kBatchSlots> images;
-            std::array<U, kBatchSlots> last_rows;
-            while (i < requests.size() && rows < kMaxPrefillRows) {
-                const auto& request = requests[i];
-                const U remaining = request.token_ids.size() - begin;
-                if (rows && (remaining > kMaxPrefillRows - rows ||
-                    use_int8_attention_splitk(rows + remaining) != use_int8_attention_splitk(rows) ||
-                    use_int8_attention_splitk(rows + remaining) != use_int8_attention_splitk(remaining))) {
-                    break;
-                }
-                const U count = std::min(remaining, kMaxPrefillRows - rows);
-                const U end = begin + count;
-                std::ranges::copy(request.token_ids.subspan(begin, count), tokens.begin() + rows);
-                for (U j = begin; j < end; ++j) {
-                    s.batch_row(*request.slot, rows + j - begin, j, request.rope_tok[j], request.rope_page[j]);
-                }
-                const U image_first = std::max(begin, request.image_token_offset);
-                const U image_end = std::min(end, request.image_token_offset + request.image_token_count);
-                if (image_first < image_end) {
-                    images[image_count++] = {subspan(request.vision_tokens,
-                        std::uint64_t{image_first - request.image_token_offset} * kMainKvRowBytes,
-                        std::uint64_t{image_end - image_first} * kMainKvRowBytes), rows + image_first - begin};
-                }
-                rows += count;
-                begin = end;
-                if (count == remaining) {
-                    last_rows[completed++] = rows - 1;
-                    ++i;
-                    begin = 0;
-                }
-            }
-            s.run_v2_forward_rows(std::span{tokens}.first(rows), true, false, std::span{images}.first(image_count));
-            if (completed) {
-                for (U j = 0; j < completed; ++j) {
-                    s.runtime.enqueue_copy_buffer(
-                        subspan(s.x, std::uint64_t{last_rows[j]} * kMainKvRowBytes, kMainKvRowBytes),
-                        subspan(s.projection, std::uint64_t{j} * kMainKvRowBytes, kMainKvRowBytes), kMainKvRowBytes);
-                }
-                s.v2_head(s.projection, completed);
-                std::ranges::copy(s.read_v2_head(completed), next_ids.begin() + first_request);
-            }
-        }
+        do {
+            prefill_batch_step(cursors, kMaxPrefillRows, stop);
+        } while (!std::ranges::all_of(cursors, &PrefillCursor::done));
     } catch (...) {
+        auto& s = *impl_;
         try {
             s.drain();
         } catch (...) {
         }
-        for (const auto& request : requests) {
-            auto& slot = *request.slot;
+        for (const auto& cursor : cursors) {
+            if (!cursor.initialized) continue;
+            auto& slot = *cursor.request.slot;
             s.discard_blocks(slot.slot_id, slot.physical_blocks);
             slot.image_block_mask.fill(0);
             slot.block_page_id.clear();
+            slot.tok_pos = 0;
+            slot.next_id = -1;
+            slot.prompt_page_count = 1;
+            slot.marker_count = slot.decode_page = slot.decode_token = 0;
         }
         throw;
     }
+}
 
-    for (U i = 0; i < requests.size(); ++i) {
-        const auto& request = requests[i];
-        auto& slot = *request.slot;
-        const U rope_base = s.slots[slot.slot_id].rope_base;
-        slot.tok_pos = request.token_ids.size();
-        slot.next_id = next_ids[i];
-        slot.prompt_page_count = page_counts[i];
-        slot.marker_count = page_counts[i];
-        slot.decode_page = request.rope_page.back() > rope_base ? request.rope_page.back() - rope_base : 0;
-        slot.decode_token = request.rope_tok.back();
+void LlmEngine::prefill_batch_step(std::span<PrefillCursor> cursors, U max_rows, std::stop_token stop) {
+    auto& s = *impl_;
+    s.require_batch();
+    if (!max_rows || max_rows > kMaxPrefillRows || cursors.size() > max_batch_slots()) {
+        throw std::invalid_argument("invalid prefill row or slot budget");
+    }
+    check_stop(stop);
+    struct Work {
+        PrefillCursor* cursor;
+        U first_row, end, old_blocks;
+    };
+    std::array<Work, kV3BatchSlots> work;
+    std::bitset<kV3BatchSlots> seen;
+    U required = 0, rows = 0, count = 0;
+    for (auto& cursor : cursors) {
+        const auto& request = cursor.request;
+        const auto tokens = request.token_ids.size();
+        if (!request.slot || !tokens || cursor.offset > tokens) {
+            throw std::invalid_argument("invalid prefill cursor");
+        }
+        if (cursor.done()) continue;
+        const auto& slot = *request.slot;
+        s.live_slot(slot);
+        if (seen.test(slot.slot_id) || slot.swapped_out || slot.finished || cursor.offset != slot.tok_pos ||
+            cursor.initialized != (cursor.offset != 0)) {
+            throw std::invalid_argument("prefill cursor does not match an active slot");
+        }
+        seen.set(slot.slot_id);
+        if (!cursor.initialized) {
+            const auto image_bytes = std::uint64_t{request.image_token_count} * kMainKvRowBytes;
+            if (tokens > max_kv_slots() || request.rope_tok.size() != tokens || request.rope_page.size() != tokens ||
+                request.image_token_offset > tokens ||
+                request.image_token_count > tokens - request.image_token_offset ||
+                (request.image_token_count && (request.vision_tokens.pool != 0 ||
+                                               request.vision_tokens.byte_size < image_bytes)) ||
+                std::ranges::any_of(request.token_ids, [](I id) {
+                    return id < 0 || id >= static_cast<I>(kVocabSize);
+                })) {
+                throw std::invalid_argument("invalid batch prompt, coordinates or vision span");
+            }
+        }
+        const U chunk = std::min<U>(tokens - cursor.offset, max_rows - rows);
+        if (!chunk) continue;
+        const U end = cursor.offset + chunk;
+        const U old_blocks = slot.physical_blocks.size();
+        required += ceil_div(end, kBlockSize) - old_blocks;
+        work[count++] = {&cursor, rows, end, old_blocks};
+        rows += chunk;
+    }
+    if (!rows) return;
+    s.require_blocks(required);
+
+    std::array<I, kMaxPrefillRows> tokens;
+    std::array<ImageCopy, kV3BatchSlots> images;
+    std::array<const Work*, kV3BatchSlots> completed;
+    U image_count = 0, completed_count = 0, touched = 0;
+    const auto rows_work = std::span{work}.first(count);
+    try {
+        for (const auto& item : rows_work) {
+            ++touched;
+            const auto& cursor = *item.cursor;
+            const auto& request = cursor.request;
+            auto& slot = *request.slot;
+            auto& owner = s.slots[slot.slot_id];
+            const U blocks = ceil_div(item.end, kBlockSize);
+            if (!cursor.initialized) {
+                const U pages = std::max<U>(1, std::ranges::count(request.token_ids, Tokenizer::kPageId));
+                const U prompt_blocks = ceil_div(request.token_ids.size(), kBlockSize);
+                owner.image_pages.assign(prompt_blocks, {kNoPage, 0});
+                owner.page_tokens.assign(pages + 1, 0);
+                slot.block_page_id.assign(prompt_blocks, kNoPage);
+                slot.image_block_mask.fill(0);
+                const auto first_page = std::ranges::find(request.token_ids, Tokenizer::kPageId);
+                owner.rope_base = first_page != request.token_ids.end() &&
+                    request.rope_page[first_page - request.token_ids.begin()]
+                    ? request.rope_page[first_page - request.token_ids.begin()] - 1 : 0;
+                const U image_end = request.image_token_offset + request.image_token_count;
+                for (U pos = 0; pos < request.token_ids.size(); ++pos) {
+                    const U page = request.rope_page[pos];
+                    if (page > owner.rope_base && page - owner.rope_base <= pages) {
+                        auto& page_tokens = owner.page_tokens[page - owner.rope_base];
+                        page_tokens = std::max(page_tokens, request.rope_tok[pos] + 1);
+                    }
+                    if (pos >= request.image_token_offset && pos < image_end) {
+                        const U b = pos / kBlockSize;
+                        auto& [first, last] = owner.image_pages[b];
+                        first = std::min(first, page);
+                        last = std::max(last, page);
+                        slot.image_block_mask[b / 32] |= 1U << (b % 32);
+                        slot.block_page_id[b] = first;
+                    }
+                }
+            }
+            slot.physical_blocks.reserve(blocks);
+            s.claim_blocks(slot.slot_id, slot.physical_blocks, blocks);
+            std::ranges::copy(request.token_ids.subspan(cursor.offset, item.end - cursor.offset),
+                              tokens.begin() + item.first_row);
+            for (U j = cursor.offset; j < item.end; ++j) {
+                s.batch_row(slot, item.first_row + j - cursor.offset, j, request.rope_tok[j], request.rope_page[j]);
+            }
+            const U image_first = std::max(cursor.offset, request.image_token_offset);
+            const U image_end = std::min(item.end, request.image_token_offset + request.image_token_count);
+            if (image_first < image_end) {
+                images[image_count++] = {subspan(request.vision_tokens,
+                    std::uint64_t{image_first - request.image_token_offset} * kMainKvRowBytes,
+                    std::uint64_t{image_end - image_first} * kMainKvRowBytes),
+                    item.first_row + image_first - cursor.offset};
+            }
+            if (item.end == request.token_ids.size()) completed[completed_count++] = &item;
+        }
+        s.run_v2_forward_rows(std::span{tokens}.first(rows), true, false, std::span{images}.first(image_count));
+        const auto finished = std::span{completed}.first(completed_count);
+        for (U i = 0; i < finished.size(); ++i) {
+            const auto& item = *finished[i];
+            const U row = item.first_row + item.end - item.cursor->offset - 1;
+            s.save_slot_hidden(item.cursor->request.slot->slot_id, row);
+            s.runtime.enqueue_copy_buffer(s.hidden_row(s.x, row), s.hidden_row(s.projection, i), kMainKvRowBytes);
+        }
+        if (!finished.empty()) {
+            s.v2_head(s.projection, completed_count);
+            const auto next_ids = s.read_v2_head(completed_count);
+            for (U i = 0; i < finished.size(); ++i) {
+                const auto& request = finished[i]->cursor->request;
+                auto& slot = *request.slot;
+                const auto& owner = s.slots[slot.slot_id];
+                slot.next_id = next_ids[i];
+                slot.prompt_page_count = owner.page_tokens.size() - 1;
+                slot.marker_count = slot.prompt_page_count;
+                slot.decode_page = request.rope_page.back() > owner.rope_base
+                    ? request.rope_page.back() - owner.rope_base : 0;
+                slot.decode_token = request.rope_tok.back();
+            }
+        } else {
+            s.drain();
+        }
+    } catch (...) {
+        bool drained = false;
+        try {
+            s.drain();
+            drained = true;
+        } catch (...) {
+        }
+        std::array<U, kV3BatchSlots> dirty;
+        U dirty_count = 0;
+        for (const auto& item : rows_work.first(touched)) {
+            const auto& cursor = *item.cursor;
+            auto& slot = *cursor.request.slot;
+            s.trim_blocks(slot.slot_id, slot.physical_blocks, item.old_blocks);
+            if (!cursor.initialized) {
+                slot.image_block_mask.fill(0);
+                slot.block_page_id.clear();
+            } else if (const U valid = cursor.offset % kBlockSize) {
+                const U block = slot.physical_blocks.back();
+                s.block_lengths[block] = valid;
+                dirty[dirty_count++] = block;
+            }
+        }
+        if (drained) s.rebuild_v2(std::span{dirty}.first(dirty_count), true);
+        throw;
+    }
+    for (const auto& item : rows_work) {
+        item.cursor->initialized = true;
+        item.cursor->offset = item.end;
+        item.cursor->request.slot->tok_pos = item.end;
     }
 }
 
 void LlmEngine::decode_batch(std::span<BatchSlotState*> active, std::stop_token stop) {
-    if (active.size() > kBatchSlots) {
-        throw std::invalid_argument("invalid v2 decode batch");
+    if (active.size() > max_batch_slots()) {
+        throw std::invalid_argument("invalid decode batch");
     }
-    std::array<Draft, kBatchSlots> suffixes{};
-    std::array<VerifyResult, kBatchSlots> out{};
+    std::array<Draft, kV3BatchSlots> suffixes{};
+    std::array<VerifyResult, kV3BatchSlots> out{};
     verify_after_next(active, std::span{suffixes}.first(active.size()), std::span{out}.first(active.size()), stop);
 }
 
@@ -1948,11 +2112,12 @@ std::optional<I> LlmEngine::decode_solo_with_penalties(BatchSlotState& slot, std
     I id = slot.next_id;
     if (id == Tokenizer::kBosId || std::ranges::find(banned_tokens, id) != banned_tokens.end()) {
         s.needs_drain = true;
+        s.normalize_head(s.hidden_row(s.v2.slot_hidden, slot.slot_id), 1);
         if (s.backend == NumericBackend::W4A8) {
-            kernels::w4a8_batched_xmx(s.runtime, s.v2.a8, s.v2.a_scale, s.head, s.logits, 1,
+            (is_v3() ? kernels::w4a8_soa_batched_xmx : kernels::w4a8_batched_xmx)(s.runtime, s.v2.a8, s.v2.a_scale, s.head, s.logits, 1,
                                       kVocabSize, kHiddenSize);
         } else {
-            kernels::w4_batched_xmx(s.runtime, s.n, s.head, s.logits, 1, kVocabSize, kHiddenSize);
+            (is_v3() ? kernels::w4_soa_batched_xmx : kernels::w4_batched_xmx)(s.runtime, s.n, s.head, s.logits, 1, kVocabSize, kHiddenSize);
         }
         std::vector<std::uint16_t> scores(kVocabSize);
         s.download(s.logits, std::span{scores});
@@ -1973,6 +2138,7 @@ std::optional<I> LlmEngine::decode_solo_with_penalties(BatchSlotState& slot, std
     s.batch_decode_row(slot, state, 0, slot.tok_pos);
     const std::span<const I> token{&id, 1};
     const I next = s.run_v2_forward_rows(token, false, true, {}, true).front();
+    s.save_slot_hidden(slot.slot_id, 0);
     s.commit(slot, state, token, next);
     if (next == -1) return std::nullopt;
     return next;
@@ -1984,10 +2150,10 @@ void LlmEngine::verify_tokens(std::span<BatchSlotState*> active, std::span<const
         decode_batch(active, stop);
         return;
     }
-    if (active.size() > kBatchSlots || drafts.size() != active.size() || out.size() != active.size()) {
-        throw std::invalid_argument("invalid v2 decode batch");
+    if (active.size() > max_batch_slots() || drafts.size() != active.size() || out.size() != active.size()) {
+        throw std::invalid_argument("invalid decode batch");
     }
-    std::array<Draft, kBatchSlots> suffixes{};
+    std::array<Draft, kV3BatchSlots> suffixes{};
     for (U i = 0; i < active.size(); ++i) {
         const auto* slot = active[i];
         if (!slot || slot->finished || slot->swapped_out || terminal(*slot, cursor(*slot), slot->next_id)) {
@@ -2017,9 +2183,9 @@ void LlmEngine::verify_tokens(std::span<BatchSlotState*> active, std::span<const
 void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<const Draft> suffixes,
                                   std::span<VerifyResult> out, std::stop_token stop) {
     auto& s = *impl_;
-    s.require_v2();
-    if (active.size() > kBatchSlots || suffixes.size() != active.size() || out.size() != active.size()) {
-        throw std::invalid_argument("invalid v2 verification batch");
+    s.require_batch();
+    if (active.size() > max_batch_slots() || suffixes.size() != active.size() || out.size() != active.size()) {
+        throw std::invalid_argument("invalid verification batch");
     }
     check_stop(stop);
     static_assert(Draft{}.ids.size() <= kBlockSize);
@@ -2031,8 +2197,8 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         std::array<DecodeCursor, Draft{}.ids.size()> after;
         std::array<I, Draft{}.ids.size()> ids;
     };
-    std::array<Work, kBatchSlots> work{};
-    std::bitset<kBatchSlots> seen;
+    std::array<Work, kV3BatchSlots> work{};
+    std::bitset<kV3BatchSlots> seen;
     U count = 0, rows = 0, required = 0;
     for (U i = 0; i < active.size(); ++i) {
         auto* slot = active[i];
@@ -2041,7 +2207,7 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         }
         s.live_slot(*slot);
         if (seen.test(slot->slot_id)) {
-            throw std::invalid_argument("duplicate slot in v2 verification batch");
+            throw std::invalid_argument("duplicate slot in verification batch");
         }
         seen.set(slot->slot_id);
         if (slot->swapped_out) {
@@ -2057,7 +2223,7 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         item.next = slot->next_id;
         auto state = cursor(*slot);
         if (terminal(*slot, state, item.next) ||
-            slot->tok_pos >= kV2KvSlots || slot->output_count >= slot->max_output_tokens) {
+            slot->tok_pos >= max_kv_slots() || slot->output_count >= slot->max_output_tokens) {
             continue;
         }
 
@@ -2074,7 +2240,7 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
                 break;
             }
             s.consume(*slot, state, id);
-            state.finished |= slot->tok_pos + j + 1 == kV2KvSlots;
+            state.finished |= slot->tok_pos + j + 1 == max_kv_slots();
             item.ids[j] = id;
             item.after[j] = state;
             ++item.count;
@@ -2085,8 +2251,8 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         rows += item.count;
         required += ceil_div(slot->tok_pos + item.count, kBlockSize) - slot->physical_blocks.size();
     }
-    if (rows > kBatchSlots) {
-        throw std::length_error("too many rows in v2 verification packet");
+    if (rows > max_batch_slots()) {
+        throw std::length_error("too many rows in verification packet");
     }
     s.require_blocks(required);
 
@@ -2100,8 +2266,8 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         }
     }
 
-    std::array<I, kBatchSlots> candidates;
-    std::array<U, kBatchSlots> dirty;
+    std::array<I, kV3BatchSlots> candidates;
+    std::array<U, kV3BatchSlots> dirty;
     U dirty_count = 0;
     const auto repair_tail = [&](const BatchSlotState& slot, U pos) {
         if (const U valid = pos % kBlockSize) {
@@ -2175,6 +2341,7 @@ void LlmEngine::verify_after_next(std::span<BatchSlotState*> active, std::span<c
         }
         if (item.extra_block != kNoBlock) slot.physical_blocks.push_back(item.extra_block);
         const auto ids = std::span{item.ids}.first(item.kept);
+        s.save_slot_hidden(slot.slot_id, item.first + item.kept - 1);
         s.commit(slot, item.after[item.kept - 1], ids, item.next);
         auto& result = out[item.index];
         std::ranges::copy(ids, result.ids.begin());

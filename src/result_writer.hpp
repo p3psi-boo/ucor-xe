@@ -6,7 +6,7 @@
 
 #include <nlohmann/json_fwd.hpp>
 
-#include <fstream>
+#include <array>
 #include <utility>
 
 namespace ucor::engine {
@@ -60,12 +60,18 @@ private:
 class OutputFile {
 public:
     explicit OutputFile(const std::filesystem::path& path);
+    ~OutputFile();
     void append(std::string_view data);
     void close();
 
 private:
+    void flush();
+    [[noreturn]] static void fail_write(const char* message);
+
     DiskReservation disk_;
-    std::ofstream stream_;
+    std::array<char, 64 * 1024> buffer_;
+    std::size_t buffered_ = 0;
+    int fd_;
 };
 
 class JsonArrayFile {

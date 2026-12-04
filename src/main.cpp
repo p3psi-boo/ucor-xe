@@ -70,7 +70,8 @@ constexpr std::string_view usage =
     "              [--max-file-bytes BYTES (default 209715200)]\n"
     "              [--retention-seconds 86400] [--allow-insecure-no-auth] [--allow-private-urls]\n"
     "ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]\n"
-    "v2 options: [--batch-pages N (1..16, default 15) | --strict-serial] [--w4a8] [--no-cmd-buf]\n"
+    "v2/v3 options: [--batch-pages N | --strict-serial] [--w4a8] [--no-cmd-buf]\n"
+    "  --batch-pages: v2: 1..16 default 15, v3: 1..64 default 64\n"
     "parse and serve accept --no-speculative. All commands accept --kernels DIR and --backend auto|l0|ocl (default auto).\n"
     "UCOR_XE_MODEL can supply --model. UCOR_XE_WEB_DIR can supply --web-dir.\n";
 
@@ -95,7 +96,6 @@ Arguments arguments(int argc, char** argv) {
     if (const auto* model = std::getenv("UCOR_XE_MODEL")) options.model = model;
     if (const auto* uid = std::getenv("UCOR_XE_WEBHOOK_UID")) options.server.webhook_uid = uid;
     if (const auto* token = std::getenv("UCOR_XE_TOKEN")) options.server.bearer_token = token;
-    bool explicit_batch = false;
     bool explicit_web_dir = false;
     for (int index = 2; index < argc; ++index) {
         const std::string_view flag = argv[index];
@@ -112,8 +112,7 @@ Arguments arguments(int argc, char** argv) {
             else if (backend == "ocl") options.backend = BackendKind::OpenCL;
             else throw std::invalid_argument("--backend expects auto, l0, or ocl");
         } else if (flag == "--batch-pages") {
-            options.window.batch_pages = bounded_number(value(), 16U, flag);
-            explicit_batch = true;
+            options.window.batch_pages = bounded_number(value(), kV3BatchSlots, flag);
         } else if (flag == "--strict-serial") options.window.strict_serial = true;
         else if (flag == "--no-speculative") options.window.enable_speculative = false;
         else if (flag == "--w4a8") options.window.numeric_backend = NumericBackend::W4A8;
@@ -149,7 +148,7 @@ Arguments arguments(int argc, char** argv) {
             throw std::invalid_argument("unexpected argument: " + std::string(flag));
         }
     }
-    if (explicit_batch && options.window.strict_serial) {
+    if (options.window.batch_pages && options.window.strict_serial) {
         throw std::invalid_argument("--batch-pages and --strict-serial are mutually exclusive");
     }
     if (options.command == Command::parse && options.input.empty()) {
@@ -309,7 +308,7 @@ void bench_gemm(Runtime& runtime, const Model& model, bool profile, std::stop_to
     constexpr std::array shapes{Shape{"sam_qkv", 4096, 2304, 768}, Shape{"clip_fc1", 257, 4096, 1024},
                                 Shape{"llm_q_proj", 64, 1280, 1280}};
     constexpr auto pool = static_cast<std::uint32_t>(PoolId::P3);
-    const auto base = model.is_v2() ? kV2P3WorkspaceOff :
+    const auto base = model.is_v3() ? kV3P3WorkspaceOff : model.is_v2() ? kV2P3WorkspaceOff :
         *align_up(model.pool_weight_bytes(PoolId::P3), kTensorAlignment);
     for (const auto& [name, m, n, k] : shapes) {
         if (stop.stop_requested()) return;
@@ -396,9 +395,10 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
           }}
         : WindowManager::open_document(options.input, stop);
     VisionEncoder vision(runtime, model);
+    vision.set_command_buffer_enabled(options.window.enable_command_buffer && !options.profile);
     LlmEngine llm(runtime, model);
-    if (model.is_v2()) llm.set_numeric_backend(options.window.numeric_backend);
-    llm.set_command_buffer_enabled(model.is_v2() && options.window.enable_command_buffer && !options.profile);
+    if (model.has_batched_kv()) llm.set_numeric_backend(options.window.numeric_backend);
+    llm.set_command_buffer_enabled(model.has_batched_kv() && options.window.enable_command_buffer && !options.profile);
     const auto requested = runtime.requested_backend();
     std::cout << "Backend: requested="
               << (requested == BackendKind::Auto ? "auto" : requested == BackendKind::LevelZero ? "l0" : "ocl")
@@ -407,19 +407,28 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
               << " cmd_buf=" << (llm.command_buffer_enabled() && runtime.supports_command_buffer() ? "on" : "off");
     if (!runtime.fallback_reason().empty()) std::cout << " fallback=" << runtime.fallback_reason();
     std::cout << '\n';
-    if (model.is_v2() && !options.window.strict_serial) {
-        const auto batch = options.window.batch_pages;
-        const auto images = std::min(batch, document.page_count);
+    if (model.has_batched_kv() && !options.window.strict_serial) {
+        const auto requested_batch = options.window.batch_pages;
+        const auto images = std::min(requested_batch, document.page_count);
         const auto document_pages = options.input.empty() ? 2U : document.page_count;
         std::vector<VisionOutput> features;
         features.reserve(images);
         const auto encode_start = begin_phase();
-        for (std::uint32_t i = 0; i < images; ++i) {
+        for (std::uint32_t first = 0; first < images;) {
             if (stop.stop_requested()) return;
-            const auto page = document.source(i);
-            const auto count = vision.token_count(page, document_pages);
-            const auto bytes = std::size_t{count} * LlmEngine::kMainKvRowBytes;
-            features.push_back(vision.encode(page, document_pages, llm.vision_batch_slot_span(i, bytes)));
+            const auto count = std::min(VisionEncoder::kMaxBatchViews, images - first);
+            std::vector<PageRgb8> pages;
+            pages.reserve(count);
+            std::array<DeviceSpan, VisionEncoder::kMaxBatchViews> outputs;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& page = pages.emplace_back(document.source(first + i));
+                const auto bytes = std::size_t{vision.token_count(page, document_pages)} * LlmEngine::kMainKvRowBytes;
+                outputs[i] = llm.vision_batch_slot_span(first + i, bytes);
+            }
+            for (auto& feature : vision.encode_batch(pages, document_pages, std::span{outputs}.first(count))) {
+                features.push_back(std::move(feature));
+            }
+            first += count;
         }
         features.back().ready.wait();
         const auto vision_time = end_phase("Vision", encode_start);
@@ -427,6 +436,15 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
                   << features.front().token_count << " tokens/page\n";
 
         const auto instruction = tokenizer.encode("Multi page parsing.");
+        const auto prompt_tokens = std::ranges::max_element(features, {}, &VisionOutput::token_count)->token_count +
+                                   instruction.size() + 2;
+        const auto blocks_per_slot = (prompt_tokens + options.decode_tokens + LlmEngine::kBlockSize - 1) /
+                                     LlmEngine::kBlockSize;
+        const auto fit_slots = std::max<std::uint32_t>(1, llm.total_kv_blocks() / blocks_per_slot);
+        const auto batch = std::min(requested_batch, fit_slots);
+        std::cout << "Bench batch_pages=" << batch;
+        if (batch < requested_batch) std::cout << " (reduced from " << requested_batch << " to fit KV cache)";
+        std::cout << '\n';
         std::vector<BatchSlotState> slots;
         slots.reserve(batch);
         const auto release = [&] {
@@ -444,15 +462,16 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
 
             runtime.reset_graph_stats();
             const auto decode_start = begin_phase();
+            std::array<BatchSlotState*, kV3BatchSlots> storage;
+            const auto active = std::span{storage}.first(llm.max_batch_slots());
             for (std::uint32_t step = 0; step < options.decode_tokens && !stop.stop_requested(); ++step) {
-                std::array<BatchSlotState*, 16> active{};
                 std::size_t count = 0;
                 for (auto& slot : slots) {
                     if (slot.finished) continue;
                     active[count++] = &slot;
                 }
                 if (!count) break;
-                llm.decode_batch(std::span(active).first(count), stop);
+                llm.decode_batch(active.first(count), stop);
             }
             const auto seconds = end_phase("Decode", decode_start) / 1000;
             std::size_t decoded = 0;
@@ -477,7 +496,8 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
     if (bytes > vision_bytes) {
         throw std::runtime_error("vision benchmark does not fit the GPU pool");
     }
-    const DeviceSpan output{pool, runtime.pool(pool).byte_size - vision_bytes, bytes};
+    const auto output = model.has_batched_kv() ? llm.vision_batch_slot_span(0, bytes)
+        : DeviceSpan{pool, runtime.pool(pool).byte_size - vision_bytes, bytes};
     const auto encode_start = begin_phase();
     auto features = vision.encode(page, 1, output);
     features.ready.wait();
@@ -504,7 +524,7 @@ void bench(const Arguments& options, Runtime& runtime, const Model& model, const
     const auto duration = end_phase("Decode", decode_start) / 1000;
     llm.release(window);
     std::cout << "Prefill: " << prefill_time << " ms, " << prompt.size() << " tokens\n";
-    if (model.is_v2()) {
+    if (model.has_batched_kv()) {
         const auto rate = duration > 0 ? decoded / duration : 0;
         std::cout << "Decode strict serial: " << rate << " tok/s per stream, "
                   << rate << " total tok/s (" << decoded << " tokens)\n";
@@ -525,15 +545,16 @@ int main(int argc, char** argv) {
         return argc == 1 ? 2 : 0;
     }
     try {
-        const auto options = arguments(argc, argv);
+        auto options = arguments(argc, argv);
         const SignalStop signals;
         const bool require_w4a8 = options.window.numeric_backend == NumericBackend::W4A8;
         auto runtime = Runtime::open_and_compile(options.kernels, options.command == Command::bench && options.profile,
                                                  options.backend, require_w4a8);
         const auto model = Model::load(runtime, options.model);
-        if (require_w4a8 && !model.is_v2()) {
-            throw std::invalid_argument("--w4a8 requires a v2 model");
+        if (require_w4a8 && !model.has_batched_kv()) {
+            throw std::invalid_argument("--w4a8 requires a v2 or v3 model");
         }
+        options.window.batch_pages = options.window.batch_pages_for(model);
         const auto tokenizer = Tokenizer::from_json(model.tokenizer_json());
         if (options.command == Command::bench) {
             bench(options, runtime, model, tokenizer, signals.token());

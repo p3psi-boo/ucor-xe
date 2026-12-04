@@ -27,6 +27,7 @@ public:
     void reset_document(std::uint32_t max_slots = 16);
     void init_slot(std::uint32_t slot_id, std::uint32_t page_id);
     void publish_completed_page(std::uint32_t page_id, std::span<const std::int32_t> tokens);
+    void prune_history(std::uint32_t first_page);
     Draft propose(std::uint32_t slot_id, std::uint32_t limit) const;
     DraftProposal propose_after(std::uint32_t slot_id, std::int32_t next_id, std::uint32_t limit) const;
     void commit(std::uint32_t slot_id, std::span<const std::int32_t> confirmed_tokens);

@@ -79,13 +79,14 @@ struct BatchSlotState {
     std::uint32_t prompt_page_count = 1;
     std::uint32_t max_output_tokens = 4096;
     std::int32_t next_id = -1;
+    std::uint32_t kv_slots = kV2KvSlots;
     bool started = false;
     bool finished = false;
     bool truncated = false;
     bool swapped_out = false;
     bool ignore_eos = false;
     std::vector<std::uint32_t> physical_blocks;
-    std::array<std::uint32_t, 32> image_block_mask{};
+    std::array<std::uint32_t, kV3KvBlocks / 32> image_block_mask{};
     std::vector<std::uint32_t> block_page_id;
     std::vector<std::int32_t> generated_tokens;
     std::unique_ptr<SwappedSlotData> swapped;
@@ -101,6 +102,13 @@ struct PrefillSlotRequest {
     DeviceSpan vision_tokens{};
     std::uint32_t image_token_offset = 0;
     std::uint32_t image_token_count = 0;
+};
+
+struct PrefillCursor {
+    PrefillSlotRequest request;
+    std::uint32_t offset = 0;
+    bool initialized = false;
+    bool done() const noexcept { return offset >= request.token_ids.size(); }
 };
 
 using GoldenSink = std::function<void(std::string_view name, std::string_view dtype,
@@ -154,6 +162,9 @@ public:
     std::uint64_t slot_host_eviction_bytes(std::uint32_t max_tokens) const noexcept;
     std::uint32_t free_kv_blocks() const noexcept;
     std::uint32_t total_kv_blocks() const noexcept;
+    std::uint32_t max_batch_slots() const noexcept;
+    std::uint32_t max_kv_slots() const noexcept;
+    bool is_v3() const noexcept;
 
     BatchSlotState allocate_batch_slot(std::uint64_t document_id, std::uint32_t page_id,
                                        std::uint32_t max_output_tokens = 4096);
@@ -166,6 +177,7 @@ public:
                             std::uint32_t image_token_offset, std::uint32_t image_token_count,
                             std::stop_token stop = {});
     void prefill_batch_slots(std::span<const PrefillSlotRequest> requests, std::stop_token stop = {});
+    void prefill_batch_step(std::span<PrefillCursor> cursors, std::uint32_t max_rows, std::stop_token stop = {});
     void decode_batch(std::span<BatchSlotState*> active, std::stop_token stop = {});
     std::optional<std::int32_t> decode_solo_with_penalties(BatchSlotState& slot,
                                                           std::span<const std::int32_t> banned_tokens,

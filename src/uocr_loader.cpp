@@ -97,11 +97,15 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
     }
 
     const bool v2 = is_v2_header(header);
-    const auto dtype = !v2 && std::ranges::equal(header.pool_bytes, kFp16HeadPoolBytes)
-        ? DType::IEEE_F16 : DType::W4G64_DG2;
-    const auto manifest = v2 ? kV2ManifestSha256
+    const bool v3 = is_v3_header(header);
+    const auto profile = v3_profile(header);
+    const bool w2 = profile == V3Profile::Dg2W2Kv4;
+    const auto dtype = v3 ? DType::W4G64_SOA_DG2
+        : !v2 && std::ranges::equal(header.pool_bytes, kFp16HeadPoolBytes) ? DType::IEEE_F16 : DType::W4G64_DG2;
+    const auto manifest = v3 ? (w2 ? kV3W2ManifestSha256 : kV3W4ManifestSha256)
+        : v2 ? kV2ManifestSha256
         : (dtype == DType::IEEE_F16 ? kFp16HeadManifestSha256 : kW4HeadManifestSha256);
-    if (json.at("lm_head_dtype") != (dtype == DType::IEEE_F16 ? "fp16" : "w4g64") ||
+    if (json.at("lm_head_dtype") != (v3 ? "w4g64_soa" : dtype == DType::IEEE_F16 ? "fp16" : "w4g64") ||
         json.at("offset_manifest_sha256") != manifest) {
         throw std::runtime_error(".uocr metadata does not match the weight layout");
     }
@@ -120,22 +124,39 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
     metadata.lm_head_dtype = dtype;
     metadata.offset_manifest_sha256 = manifest;
     metadata.format_version = header.version;
-    if (v2) {
+    metadata.v3_profile = profile;
+    if (v2 || v3) {
+        metadata.kv_slots = v3 ? kV3KvSlots : kV2KvSlots;
+        metadata.pool_capacities = v3 ? (w2 ? kV3W2PoolCapacities : kV3W4PoolCapacities) : kV2PoolCapacities;
         const auto& version = json.at("format_version");
         const auto& kv_slots = json.at("kv_slots");
         const auto& capacities = json.at("pool_capacity_mib");
-        if (!version.is_number_unsigned() || version != kUocrV2Version ||
-            !kv_slots.is_number_unsigned() || kv_slots != kV2KvSlots ||
-            !capacities.is_array() || capacities.size() != kV2PoolCapacities.size()) {
-            throw std::runtime_error("Invalid .uocr v2 metadata");
+        if (!version.is_number_unsigned() || version != metadata.format_version ||
+            !kv_slots.is_number_unsigned() || kv_slots != metadata.kv_slots ||
+            !capacities.is_array() || capacities.size() != kDevicePoolCount) {
+            throw std::runtime_error("Invalid .uocr batched KV metadata");
         }
-        for (std::size_t i = 0; i < kV2PoolCapacities.size(); ++i) {
-            if (!capacities[i].is_number_unsigned() || capacities[i] != (kV2PoolCapacities[i] >> 20)) {
-                throw std::runtime_error("Invalid .uocr v2 pool capacity metadata");
+        for (std::size_t i = 0; i < kDevicePoolCount; ++i) {
+            if (!capacities[i].is_number_unsigned() || capacities[i] != (metadata.pool_capacities[i] >> 20)) {
+                throw std::runtime_error("Invalid .uocr pool capacity metadata");
             }
         }
-        metadata.kv_slots = kV2KvSlots;
-        metadata.pool_capacities = kV2PoolCapacities;
+    }
+    if (v3) {
+        const auto& moe_bits = json.at("moe_bits");
+        const auto& kv_bits = json.at("kv_bits");
+        const auto& pool_bytes = json.at("pool_bytes");
+        if (json.at("v3_profile") != (w2 ? "dg2-w2-kv4" : "dg2-w4-kv4") ||
+            !moe_bits.is_number_unsigned() || moe_bits != (w2 ? 2 : 4) ||
+            !kv_bits.is_number_unsigned() || kv_bits != 4 ||
+            !pool_bytes.is_array() || pool_bytes.size() != kDevicePoolCount) {
+            throw std::runtime_error("Invalid .uocr v3 profile metadata");
+        }
+        for (std::size_t i = 0; i < kDevicePoolCount; ++i) {
+            if (!pool_bytes[i].is_number_unsigned() || pool_bytes[i] != header.pool_bytes[i]) {
+                throw std::runtime_error("Invalid .uocr v3 pool byte metadata");
+            }
+        }
     }
     metadata.config = std::move(json.at("config"));
     metadata.tokenizer = std::move(json.at("tokenizer"));
@@ -238,7 +259,7 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
     impl.weight_bytes[static_cast<std::size_t>(PoolId::HOST)] = header.reserved[0];
 
     decltype(impl.weight_bytes) pool_bases{};
-    const auto segment_count = model.is_v2() ? pool_bases.size() : kDevicePoolCount;
+    const auto segment_count = model.has_batched_kv() ? pool_bases.size() : kDevicePoolCount;
     auto base = header.data_off;
     for (std::size_t i = 0; i < segment_count; ++i) {
         const auto bytes = impl.weight_bytes[i];
@@ -254,14 +275,17 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
     impl.names.reserve(impl.entries.size());
 
     decltype(pool_bases) ends{};
+    decltype(pool_bases) counts{};
     std::string_view previous;
     std::string manifest;
-    manifest.reserve(impl.entries.size() * 80);
+    if (!model.is_v3()) {
+        manifest.reserve(impl.entries.size() * 80);
+    }
     for (std::size_t i = 0; i < impl.entries.size(); ++i) {
         const auto& entry = impl.entries[i];
         const auto name = tensor_name(entry);
         if (!valid_tensor_entry(entry, header) || name <= previous ||
-            !valid_model_tensor(entry, name, impl.metadata)) {
+            (!model.is_v3() && !valid_model_tensor(entry, name, impl.metadata))) {
             throw std::runtime_error("Invalid or unsorted .uocr tensor entry #" + std::to_string(i));
         }
         auto& end = ends[entry.pool];
@@ -269,18 +293,29 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
             throw std::runtime_error("Invalid .uocr tensor offset: " + std::string(name));
         }
         check_padding(file.subspan(pool_bases[entry.pool] + end, entry.pool_off - end));
+        if (is_soa_dtype(static_cast<DType>(entry.dtype))) {
+            const auto scale_bytes = *dg2_tile_count(entry) * (kW4TileRows * 2);
+            check_padding(file.subspan(pool_bases[entry.pool] + entry.pool_off + scale_bytes,
+                                       *align_up(scale_bytes, kTensorAlignment) - scale_bytes));
+        }
         end = entry.pool_off + entry.bytes;
+        ++counts[entry.pool];
         impl.names.emplace(name, i);
         previous = name;
 
-        manifest += name;
-        manifest += '\t';
-        manifest += std::to_string(entry.pool);
-        manifest += '\t';
-        manifest += std::to_string(entry.pool_off);
-        manifest += '\t';
-        manifest += std::to_string(entry.bytes);
-        manifest += '\n';
+        if (!model.is_v3()) {
+            manifest += name;
+            manifest += '\t';
+            manifest += std::to_string(entry.pool);
+            manifest += '\t';
+            manifest += std::to_string(entry.pool_off);
+            manifest += '\t';
+            manifest += std::to_string(entry.bytes);
+            manifest += '\n';
+        }
+    }
+    if (model.is_v3() && counts != decltype(counts){477, 960, 1152, 181, 1}) {
+        throw std::runtime_error("Invalid .uocr v3 tensor counts");
     }
     for (std::size_t i = 0; i < segment_count; ++i) {
         if (align_up(ends[i], kSectionAlignment) != impl.weight_bytes[i]) {
@@ -289,8 +324,11 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
         check_padding(file.subspan(pool_bases[i] + ends[i], impl.weight_bytes[i] - ends[i]));
     }
 
+    const auto manifest_data = model.is_v3()
+        ? std::string_view{reinterpret_cast<const char*>(file.data() + header.dir_off), header.json_off - header.dir_off}
+        : std::string_view{manifest};
     std::array<unsigned char, SHA256_DIGEST_LENGTH> digest{};
-    if (!SHA256(reinterpret_cast<const unsigned char*>(manifest.data()), manifest.size(), digest.data())) {
+    if (!SHA256(reinterpret_cast<const unsigned char*>(manifest_data.data()), manifest_data.size(), digest.data())) {
         throw std::runtime_error("Cannot hash .uocr tensor manifest");
     }
     for (std::size_t i = 0; i < digest.size(); ++i) {
@@ -309,7 +347,7 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
                                          std::span<const Event>{&uploaded, uploaded ? 1U : 0U});
     }
     uploaded.wait();
-    if (model.is_v2()) {
+    if (model.has_batched_kv()) {
         impl.host_weights = mapping->keep_suffix(pool_bases[static_cast<std::size_t>(PoolId::HOST)]);
         impl.host_mapping = std::move(mapping);
     }
@@ -349,7 +387,7 @@ std::uint64_t Model::host_weight_bytes() const noexcept {
 }
 
 std::span<const std::byte, 2560> Model::embedding_row(std::uint32_t token_id) const {
-    if (!is_v2()) {
+    if (!has_batched_kv()) {
         throw std::logic_error(".uocr v1 embeddings reside in device memory");
     }
     constexpr auto row_bytes = std::span<const std::byte, 2560>::extent;

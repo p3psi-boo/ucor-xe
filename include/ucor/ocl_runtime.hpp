@@ -123,7 +123,13 @@ struct KernelTiming {
     X(xmx_gemm_bias_f16) \
     X(xmx_gemm_f16) \
     X(xmx_gemm_small_bias_f16) \
-    X(xmx_gemm_small_f16)
+    X(xmx_gemm_small_f16) \
+    X(clip_flash_attn_q8) \
+    X(sam_global_flash_attn_q8) \
+    X(vision_resize_x_rgb8) \
+    X(vision_resize_y_letterbox_norm) \
+    X(w4_soa_gemm_bias_f16) \
+    X(w4_soa_gemm_f16)
 
 #define UCOR_BATCH_KERNEL_IDS(X) \
     X(W4BatchedXmx, w4_batched_xmx) \
@@ -162,7 +168,38 @@ struct KernelTiming {
     X(W4MoeCompactGateupSwiglu, w4_moe_compact_gateup_swiglu) \
     X(W4MoeCompactBatchedXmx, w4_moe_compact_batched_xmx) \
     X(W4A8MoeCompactGateupSwiglu, w4a8_moe_compact_gateup_swiglu) \
-    X(W4A8MoeCompactBatchedXmx, w4a8_moe_compact_batched_xmx)
+    X(W4A8MoeCompactBatchedXmx, w4a8_moe_compact_batched_xmx) \
+    X(CopySpliceInt4Kv, copy_splice_int4_kv) \
+    X(DashKvFusedInt4, dash_kv_fused_int4) \
+    X(DashRouteBatchedV3, dash_route_batched_v3) \
+    X(KBarUpdateBlocksV3, kbar_update_blocks_v3) \
+    X(Page2dRopeWriteKvInt4, page2d_rope_write_kv_int4) \
+    X(SrSwaInt4BatchedDecode, sr_swa_int4_batched_decode) \
+    X(SrSwaInt4SplitK, sr_swa_int4_splitk) \
+    X(W2SoaMoeCompactBatchedXmx, w2_soa_moe_compact_batched_xmx) \
+    X(W2SoaMoeCompactGateupSwiglu, w2_soa_moe_compact_gateup_swiglu) \
+    X(W2A8SoaMoeCompactBatchedXmx, w2a8_soa_moe_compact_batched_xmx) \
+    X(W2A8SoaMoeCompactGateupSwiglu, w2a8_soa_moe_compact_gateup_swiglu) \
+    X(W4SoaBatchedLmHeadArgmax, w4_soa_batched_lm_head_argmax) \
+    X(W4SoaBatchedXmx, w4_soa_batched_xmx) \
+    X(W4SoaBatchedXmxAdd, w4_soa_batched_xmx_add) \
+    X(W4SoaFusedGateupSwigluBatched, w4_soa_fused_gateup_swiglu_batched) \
+    X(W4SoaFusedQkvDashBatched, w4_soa_fused_qkv_dash_batched) \
+    X(W4SoaMoeCompactBatchedXmx, w4_soa_moe_compact_batched_xmx) \
+    X(W4SoaMoeCompactGateupSwiglu, w4_soa_moe_compact_gateup_swiglu) \
+    X(W4A8BatchedXmxAddWide, w4a8_batched_xmx_add_wide) \
+    X(W4A8BatchedXmxWide, w4a8_batched_xmx_wide) \
+    X(W4A8FusedGateupSwigluWide, w4a8_fused_gateup_swiglu_wide) \
+    X(W4A8SoaBatchedLmHeadArgmax, w4a8_soa_batched_lm_head_argmax) \
+    X(W4A8SoaBatchedXmx, w4a8_soa_batched_xmx) \
+    X(W4A8SoaBatchedXmxAdd, w4a8_soa_batched_xmx_add) \
+    X(W4A8SoaBatchedXmxAddWide, w4a8_soa_batched_xmx_add_wide) \
+    X(W4A8SoaBatchedXmxWide, w4a8_soa_batched_xmx_wide) \
+    X(W4A8SoaFusedGateupSwigluBatched, w4a8_soa_fused_gateup_swiglu_batched) \
+    X(W4A8SoaFusedGateupSwigluWide, w4a8_soa_fused_gateup_swiglu_wide) \
+    X(W4A8SoaFusedQkvDashBatched, w4a8_soa_fused_qkv_dash_batched) \
+    X(W4A8SoaMoeCompactBatchedXmx, w4a8_soa_moe_compact_batched_xmx) \
+    X(W4A8SoaMoeCompactGateupSwiglu, w4a8_soa_moe_compact_gateup_swiglu)
 
 enum class KernelId {
 #define UCOR_KERNEL_ID(name) name,
@@ -242,6 +279,7 @@ public:
                         std::span<const Event> wait, std::span<const KernelArg> args);
     Event launch_kernel(KernelId id, std::size_t local_size, std::size_t groups,
                         std::span<const Event> wait, std::span<const KernelArg> args, bool need_event = true);
+    Event marker(std::span<const Event> wait = {});
     bool supports_command_buffer() const noexcept;
     bool has_recorded_graph(const CommandBufferKey& key) const noexcept;
     bool begin_record(const CommandBufferKey& key);

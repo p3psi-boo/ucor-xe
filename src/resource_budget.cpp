@@ -219,17 +219,26 @@ std::uint64_t memory_available() {
 DiskReservation::DiskReservation(const fs::path& directory)
     : directory_(directory), device_(disk_device(directory)) {}
 
-DiskReservation::~DiskReservation() { consume(bytes_); }
+DiskReservation::~DiskReservation() { release(); }
 
 void DiskReservation::grow(std::uint64_t bytes) {
-    if (!bytes) return;
+    if (bytes) reserve(bytes, 0);
+}
+
+void DiskReservation::ensure(std::uint64_t bytes, std::uint64_t preferred_balance) {
+    if (bytes > bytes_) reserve(bytes - bytes_, std::max(bytes, preferred_balance) - bytes_);
+}
+
+void DiskReservation::reserve(std::uint64_t required, std::uint64_t preferred) {
     std::lock_guard lock(ledger_mutex);
     const auto it = ledger.find(device_);
     const auto reserved = it == ledger.end() ? 0 : it->second;
-    if (bytes > disk_available(directory_, reserved))
+    const auto available = disk_available(directory_, reserved);
+    if (required > available)
         throw DiskFull("insufficient disk space after accounting for concurrent writes and the safety reserve");
-    ledger[device_] = reserved + bytes;
-    bytes_ += bytes;
+    const auto grant = preferred <= available ? std::max(required, preferred) : required;
+    ledger[device_] = reserved + grant;
+    bytes_ += grant;
 }
 
 void DiskReservation::consume(std::uint64_t bytes) noexcept {
@@ -271,7 +280,7 @@ std::variant<SegmentPlan, ResourceFailure> plan_segment(const SystemResources& s
                 left -= bytes;
                 return true;
             };
-            if (fits(2 * raster * kPageRgbBytes) && fits(limits.carry_bytes) && fits(2 * kPageRgbBytes) &&
+            if (fits(2 * raster * limits.raster_page_bytes) && fits(limits.carry_bytes) && fits(2 * kPageRgbBytes) &&
                 fits(limits.fixed_host_bytes) && limits.host_bytes_per_page <= left / pages)
                 return SegmentPlan{pages, raster, static_cast<std::size_t>(store)};
         }

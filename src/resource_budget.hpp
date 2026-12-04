@@ -11,7 +11,10 @@ namespace ucor::engine {
 inline constexpr std::uint64_t kMiB = 1024 * 1024;
 inline constexpr std::uint32_t kRasterSide = 2048;
 inline constexpr std::uint32_t kRasterRoundedSide = kRasterSide + 1;
-inline constexpr std::uint64_t kPageRgbBytes = std::uint64_t{kRasterRoundedSide} * kRasterRoundedSide * 3;
+constexpr std::uint64_t raster_rgb_bytes(std::uint32_t side) {
+    return std::uint64_t{side} * side * 3;
+}
+inline constexpr std::uint64_t kPageRgbBytes = raster_rgb_bytes(kRasterRoundedSide);
 
 struct ResourceFailure : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -29,11 +32,15 @@ public:
     DiskReservation& operator=(const DiskReservation&) = delete;
 
     void grow(std::uint64_t bytes);
+    void ensure(std::uint64_t bytes, std::uint64_t preferred_balance);
     void consume(std::uint64_t bytes) noexcept;
+    void release() noexcept { consume(bytes_); }
 
     static std::uint64_t reserved(const std::filesystem::path& directory);
 
 private:
+    void reserve(std::uint64_t required, std::uint64_t preferred);
+
     std::filesystem::path directory_;
     std::uint64_t device_;
     std::uint64_t bytes_ = 0;
@@ -48,6 +55,7 @@ struct EngineLimits {
     std::uint32_t max_segment_pages;
     bool natural_window;
     std::uint64_t carry_bytes, fixed_host_bytes, host_bytes_per_page;
+    std::uint64_t raster_page_bytes = kPageRgbBytes;
 };
 
 struct SegmentPlan {

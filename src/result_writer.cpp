@@ -1,6 +1,7 @@
 #include "result_writer.hpp"
 
 #include "ucor/format.hpp"
+#include "ucor/vision_encoder.hpp"
 
 #include <mupdf/fitz.h>
 #include <nlohmann/json.hpp>
@@ -8,14 +9,16 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <limits>
+#include <list>
 #include <mutex>
-#include <regex>
 #include <unistd.h>
 
 namespace ucor::engine {
@@ -119,29 +122,71 @@ std::uint32_t PageSelection::page_at(std::uint32_t index) const {
 }
 
 struct RasterDocument {
+    using Context = std::unique_ptr<fz_context, decltype(&fz_drop_context)>;
+    struct Reader {
+        Context context;
+        fz_document* document = nullptr;
+
+        explicit Reader(Context ctx) : context(std::move(ctx)) {}
+        ~Reader() { fz_drop_document(context.get(), document); }
+    };
+
     std::array<std::mutex, FZ_LOCK_MAX> mutexes;
     fz_locks_context locks{
         &mutexes,
         [](void* user, int lock) { (*static_cast<decltype(&mutexes)>(user))[lock].lock(); },
         [](void* user, int lock) { (*static_cast<decltype(&mutexes)>(user))[lock].unlock(); }
     };
-    std::unique_ptr<fz_context, decltype(&fz_drop_context)> context{nullptr, fz_drop_context};
+    Context context{nullptr, fz_drop_context};
     std::size_t store_bytes = 0;
-    std::mutex clone_mutex;
+    std::uint64_t store_generation = 0;
+    std::mutex pool_mutex;
+    std::list<Reader> idle;
     std::string filename;
     const char* mime = nullptr;
     int fd = -1;
     std::uint32_t page_count = 0;
 
     ~RasterDocument() {
+        idle.clear();
         if (fd >= 0) close(fd);
     }
 
+    struct Lease {
+        RasterDocument& owner;
+        std::list<Reader> reader;
+        std::uint64_t generation;
+
+        explicit Lease(RasterDocument& raster, ErrorCode error = ErrorCode::input_conversion_failed) : owner(raster) {
+            std::lock_guard lock(owner.pool_mutex);
+            generation = owner.store_generation;
+            if (!owner.idle.empty()) {
+                reader.splice(reader.begin(), owner.idle, owner.idle.begin());
+            } else {
+                Context clone(fz_clone_context(owner.context.get()), fz_drop_context);
+                if (!clone) throw Failure(error, "could not clone rasterizer context");
+                reader.emplace_back(std::move(clone));
+            }
+        }
+
+        ~Lease() {
+            std::lock_guard lock(owner.pool_mutex);
+            if (generation == owner.store_generation) owner.idle.splice(owner.idle.begin(), reader);
+        }
+
+        fz_context* context() const { return reader.front().context.get(); }
+
+        fz_document* document(ErrorCode error) {
+            auto& doc = reader.front().document;
+            if (!doc) doc = owner.open(context(), error);
+            return doc;
+        }
+    };
+
     void set_store(std::size_t bytes) {
-        std::lock_guard lock(clone_mutex);
-        if (store_bytes && bytes >= store_bytes) return;
-        std::unique_ptr<fz_context, decltype(&fz_drop_context)> next(
-            fz_new_context(nullptr, &locks, bytes), fz_drop_context);
+        std::lock_guard lock(pool_mutex);
+        if (context && bytes == store_bytes) return;
+        Context next(fz_new_context(nullptr, &locks, bytes), fz_drop_context);
         if (!next) throw Failure(ErrorCode::input_conversion_failed, "could not initialize rasterizer");
         auto* ctx = next.get();
         fz_try(ctx) {
@@ -150,11 +195,13 @@ struct RasterDocument {
         fz_catch(ctx) {
             throw Failure(ErrorCode::page_count_failed, fz_caught_message(ctx));
         }
+        idle.clear();
         context.swap(next);
         store_bytes = bytes;
+        ++store_generation;
     }
 
-    auto open(fz_context* ctx, ErrorCode error) const {
+    fz_document* open(fz_context* ctx, ErrorCode error) const {
         fz_stream* stream = nullptr;
         fz_document* doc = nullptr;
         fz_var(stream);
@@ -173,13 +220,14 @@ struct RasterDocument {
             fz_drop_document(ctx, doc);
             throw Failure(error, fz_caught_message(ctx));
         }
-        const auto drop = [ctx](fz_document* doc) { fz_drop_document(ctx, doc); };
-        return std::unique_ptr<fz_document, decltype(drop)>(doc, drop);
+        return doc;
     }
 
-    auto render_pixmap(fz_context* ctx, std::uint32_t index, std::stop_token stop) const try {
+    auto render_pixmap(Lease& reader, std::uint32_t index, std::stop_token stop,
+                       std::uint32_t max_side = kRasterSide) const try {
         if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
-        const auto document = open(ctx, ErrorCode::input_conversion_failed);
+        auto* ctx = reader.context();
+        auto* document = reader.document(ErrorCode::input_conversion_failed);
         fz_page* page = nullptr;
         fz_pixmap* raw = nullptr;
         fz_device* device = nullptr;
@@ -190,18 +238,19 @@ struct RasterDocument {
         fz_var(raw);
         fz_var(device);
         fz_try(ctx) {
-            page = fz_load_page(ctx, document.get(), static_cast<int>(index));
+            page = fz_load_page(ctx, document, static_cast<int>(index));
             const auto bounds = fz_bound_page(ctx, page);
             const auto width = bounds.x1 - bounds.x0;
             const auto height = bounds.y1 - bounds.y0;
             if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
                 fz_throw(ctx, FZ_ERROR_GENERIC, "invalid page dimensions");
             }
-            const auto scale = std::min(2.0f, static_cast<float>(kRasterSide) / std::max(width, height));
+            const auto scale = std::min(2.0f, static_cast<float>(max_side) / std::max(width, height));
+            const auto rounded = static_cast<int>(max_side == kRasterSide ? kRasterRoundedSide : max_side);
             const auto transform = fz_concat(fz_translate(-bounds.x0, -bounds.y0), fz_scale(scale, scale));
             const auto bbox = fz_make_irect(0, 0,
-                std::clamp(static_cast<int>(std::ceil(width * scale)), 1, static_cast<int>(kRasterRoundedSide)),
-                std::clamp(static_cast<int>(std::ceil(height * scale)), 1, static_cast<int>(kRasterRoundedSide)));
+                std::clamp(static_cast<int>(std::ceil(width * scale)), 1, rounded),
+                std::clamp(static_cast<int>(std::ceil(height * scale)), 1, rounded));
             raw = fz_new_pixmap_with_bbox(ctx, fz_device_rgb(ctx), bbox, nullptr, 0);
             fz_clear_pixmap_with_value(ctx, raw, 255);
             device = fz_new_draw_device(ctx, transform, raw);
@@ -227,14 +276,11 @@ struct RasterDocument {
         throw Failure(failure.code, "page " + std::to_string(index + 1) + ": " + failure.what());
     }
 
-    PageRgb8 render(std::uint32_t index, std::stop_token stop) {
-        const std::unique_ptr<fz_context, decltype(&fz_drop_context)> clone([&] {
-            std::lock_guard lock(clone_mutex);
-            return fz_clone_context(context.get());
-        }(), fz_drop_context);
-        if (!clone) throw Failure(ErrorCode::input_conversion_failed, "could not clone rasterizer context");
-        auto* ctx = clone.get();
-        const auto pixmap = render_pixmap(ctx, index, stop);
+    PageRgb8 render(std::uint32_t index, std::stop_token stop, std::uint32_t max_side) {
+        if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
+        Lease reader(*this);
+        auto* ctx = reader.context();
+        const auto pixmap = render_pixmap(reader, index, stop, max_side);
         auto* raw = pixmap.get();
         PageRgb8 rgb{index, static_cast<std::uint32_t>(fz_pixmap_width(ctx, raw)),
                     static_cast<std::uint32_t>(fz_pixmap_height(ctx, raw)), 0, {}};
@@ -286,6 +332,26 @@ struct Block {
     std::string markdown;
 };
 
+bool ascii_iequal(std::string_view left, std::string_view right) {
+    return std::ranges::equal(left, right, [](char a, char b) {
+        return (a >= 'A' && a <= 'Z' ? a + ('a' - 'A') : a) == b;
+    });
+}
+
+bool has_table_tag(std::string_view text) {
+    constexpr std::array names{"table", "caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th"};
+    constexpr std::string_view word = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_";
+    for (auto start = text.find('<'); start != text.npos; start = text.find('<', start + 1)) {
+        auto name = text.substr(start + 1);
+        if (name.starts_with('/')) name.remove_prefix(1);
+        const auto end = name.find_first_not_of(word);
+        if (end == name.npos) return false;
+        if (std::ranges::any_of(names, [&](std::string_view tag) { return ascii_iequal(name.substr(0, end), tag); }))
+            return name.find('>', end) != name.npos;
+    }
+    return false;
+}
+
 std::string table_text(std::string_view html) {
     std::string text;
     while (!html.empty()) {
@@ -295,9 +361,9 @@ std::string table_text(std::string_view html) {
         html.remove_prefix(tag + 1);
         const auto end = html.find('>');
         if (end == html.npos) break;
-        const auto name = lowercase(trim(html.substr(0, end)));
-        if (name == "/tr") text += '\n';
-        if (name == "/td" || name == "/th") text += '\t';
+        const auto name = trim_view(html.substr(0, end));
+        if (ascii_iequal(name, "/tr")) text += '\n';
+        if (ascii_iequal(name, "/td") || ascii_iequal(name, "/th")) text += '\t';
         html.remove_prefix(end + 1);
     }
     return trim(text);
@@ -501,9 +567,20 @@ struct LayoutTag {
     int level = 0;
 };
 
+std::string_view skip_space(std::string_view text) {
+    const auto start = text.find_first_not_of(" \t\r\n\f\v");
+    return start == text.npos ? text.substr(text.size()) : text.substr(start);
+}
+
+std::size_t native_marker(std::string_view text, std::string_view name) {
+    if (!text.starts_with('<')) return 0;
+    auto tail = skip_space(text.substr(1));
+    if (!tail.starts_with(name)) return 0;
+    tail = skip_space(tail.substr(name.size()));
+    return tail.starts_with('>') ? text.size() - tail.size() + 1 : 0;
+}
+
 std::optional<LayoutTag> native_layout(std::string_view text, bool child) {
-    static const std::regex level_marker(R"(^<\s*LEVEL\s*([0-9]+)\s*>)");
-    static const std::regex fork_marker(R"(^<\s*FORK\s*>)");
     constexpr std::string_view letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
     auto tail = trim_view(text);
     LayoutTag tag;
@@ -513,12 +590,18 @@ std::optional<LayoutTag> native_layout(std::string_view text, bool child) {
         tail = end == tail.npos ? std::string_view{} : trim_view(tail.substr(end));
     }
     const auto read_level = [&] {
-        std::match_results<std::string_view::const_iterator> match;
-        if (tail.empty() || !std::regex_search(tail.begin(), tail.end(), match, level_marker)) return false;
+        if (!tail.starts_with('<')) return false;
+        auto marker = skip_space(tail.substr(1));
+        if (!marker.starts_with("LEVEL")) return false;
+        marker = skip_space(marker.substr(5));
+        const auto end = marker.find_first_not_of("0123456789");
+        if (!end || end == marker.npos) return false;
+        const auto closing = skip_space(marker.substr(end));
+        if (!closing.starts_with('>')) return false;
         int level = 0;
-        const auto [ptr, ec] = std::from_chars(match[1].first, match[1].second, level);
-        if (ec == std::errc{} && ptr == match[1].second && level >= 1 && level <= 6) tag.level = level;
-        tail = trim_view(tail.substr(match.length()));
+        const auto [ptr, ec] = std::from_chars(marker.data(), marker.data() + end, level);
+        if (ec == std::errc{} && ptr == marker.data() + end && level >= 1 && level <= 6) tag.level = level;
+        tail = trim_view(closing.substr(1));
         return true;
     };
     const bool has_level = read_level();
@@ -543,9 +626,8 @@ std::optional<LayoutTag> native_layout(std::string_view text, bool child) {
         }
     }
     if (!has_level) read_level();
-    std::match_results<std::string_view::const_iterator> fork;
-    if (!tail.empty() && std::regex_search(tail.begin(), tail.end(), fork, fork_marker)) {
-        tail.remove_prefix(fork.length());
+    if (const auto fork = native_marker(tail, "FORK")) {
+        tail.remove_prefix(fork);
         if (child && !has_coords && tag.category.empty()) return std::nullopt;
     } else if (child && !has_coords) {
         return std::nullopt;
@@ -558,31 +640,31 @@ std::vector<LayoutTag> layout_tags(std::string_view text) {
     if (text.empty()) return {};
     constexpr std::string_view ref_open = "<|ref|>", ref_close = "<|/ref|>";
     constexpr std::string_view det_open = "<|det|>", det_close = "<|/det|>";
-    static const std::regex opening(R"(<\s*(BLOCK|CHILD)\s*>|<\|(?:ref|det)\|>)");
-    using Iterator = std::regex_iterator<std::string_view::const_iterator>;
-    auto marker = Iterator(text.begin(), text.end(), opening);
-    const Iterator end;
-    const auto is_child = [](const Iterator& item) {
-        return (*item)[1].matched && *(*item)[1].first == 'C';
+    enum Kind { block, child_block, ref, det };
+    struct Marker {
+        std::size_t pos, end;
+        Kind kind;
     };
-    const auto skip_connections = [&](Iterator& item) {
-        while (item != end && is_child(item) &&
-               !native_layout(text.substr(item->position() + item->length()), true)) {
-            ++item;
+    const auto next_marker = [&](std::size_t from) -> Marker {
+        for (auto pos = text.find('<', from); pos != text.npos; pos = text.find('<', pos + 1)) {
+            const auto tail = text.substr(pos);
+            if (tail.starts_with(ref_open)) return {pos, pos + ref_open.size(), ref};
+            if (tail.starts_with(det_open)) return {pos, pos + det_open.size(), det};
+            if (const auto size = native_marker(tail, "BLOCK")) return {pos, pos + size, block};
+            if (const auto size = native_marker(tail, "CHILD"); size && native_layout(tail.substr(size), true))
+                return {pos, pos + size, child_block};
         }
+        return {text.size(), text.size(), block};
     };
-    skip_connections(marker);
-    const auto start = [&] { return marker == end ? text.size() : static_cast<std::size_t>(marker->position()); };
-    if (marker == end) return {};
-    std::vector<LayoutTag> tags{{{}, {}, text.substr(0, start())}};
-    while (marker != end) {
-        const auto pos = start();
-        const auto open = text.substr(pos, marker->length());
-        const bool native = (*marker)[1].matched;
-        const bool child = is_child(marker);
-        ++marker;
-        skip_connections(marker);
-        auto remaining = text.substr(pos + open.size(), start() - pos - open.size());
+    auto marker = next_marker(0);
+    if (marker.pos == text.size()) return {};
+    std::vector<LayoutTag> tags{{{}, {}, text.substr(0, marker.pos)}};
+    while (marker.pos != text.size()) {
+        const auto current = marker;
+        marker = next_marker(current.end);
+        const bool native = current.kind == block || current.kind == child_block;
+        const bool child = current.kind == child_block;
+        auto remaining = text.substr(current.end, marker.pos - current.end);
         if (native) {
             if (auto tag = native_layout(remaining, child)) {
                 if (child && tag->category.empty()) {
@@ -594,18 +676,16 @@ std::vector<LayoutTag> layout_tags(std::string_view text) {
             continue;
         }
         LayoutTag tag;
-        const auto close = open == ref_open ? ref_close : det_close;
+        const auto close = current.kind == ref ? ref_close : det_close;
         const auto closing = remaining.find(close);
         if (closing == remaining.npos) continue;
         const auto payload = trim_view(remaining.substr(0, closing));
         remaining.remove_prefix(closing + close.size());
-        if (open == ref_open) {
+        if (current.kind == ref) {
             tag.category = payload;
-            if (text.substr(start()).starts_with(det_open) && trim_view(remaining).empty()) {
-                auto next = std::next(marker);
-                skip_connections(next);
-                const auto paired_end = next == end ? text.size() : static_cast<std::size_t>(next->position());
-                const auto coords_and_body = text.substr(start() + det_open.size(), paired_end - start() - det_open.size());
+            if (marker.pos != text.size() && marker.kind == det && trim_view(remaining).empty()) {
+                const auto next = next_marker(marker.end);
+                const auto coords_and_body = text.substr(marker.end, next.pos - marker.end);
                 const auto det_end = coords_and_body.find(det_close);
                 if (det_end != coords_and_body.npos) {
                     tag.boxes = model_boxes(coords_and_body.substr(0, det_end), legacy_coord_max);
@@ -626,10 +706,45 @@ std::vector<LayoutTag> layout_tags(std::string_view text) {
     return tags;
 }
 
+std::size_t control_marker(std::string_view text) {
+    auto tail = text.substr(1);
+    if (tail.starts_with('|')) {
+        tail.remove_prefix(1);
+        if (tail.starts_with('/')) tail.remove_prefix(1);
+        for (std::string_view marker : {"ref|>", "det|>", "grounding|>", "EOT|>"}) {
+            if (tail.starts_with(marker)) return text.size() - tail.size() + marker.size();
+        }
+        return 0;
+    }
+    tail = skip_space(tail);
+    if (tail.starts_with('/')) tail = skip_space(tail.substr(1));
+    const auto name_end = tail.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+    const auto name = tail.substr(0, name_end);
+    if (name_end == tail.npos) return 0;
+    tail = skip_space(tail.substr(name_end));
+    if (name == "PAGE" || name == "LEVEL") {
+        const auto end = tail.find_first_not_of("0123456789");
+        if (end == tail.npos) return 0;
+        tail = skip_space(tail.substr(end));
+    } else if (name != "BLOCK" && name != "FORK" && name != "CHILD" && name != "MERGE" && name != "image") {
+        return 0;
+    }
+    return tail.starts_with('>') ? text.size() - tail.size() + 1 : 0;
+}
+
 std::string clean_layout_text(std::string_view raw) {
-    static const std::regex controls(
-        R"(<\s*/?\s*(?:(?:BLOCK|FORK|CHILD|MERGE|image)\s*|(?:PAGE|LEVEL)\s*[0-9]*\s*)>|<\|/?(?:ref|det|grounding|EOT)\|>)");
-    auto text = std::regex_replace(std::string(raw), controls, "");
+    std::string text;
+    text.reserve(raw.size());
+    std::size_t start = 0;
+    for (auto pos = raw.find('<'); pos != raw.npos; pos = raw.find('<', pos)) {
+        if (const auto size = control_marker(raw.substr(pos))) {
+            text.append(raw.substr(start, pos - start));
+            start = pos += size;
+        } else {
+            ++pos;
+        }
+    }
+    text.append(raw.substr(start));
     constexpr std::array<std::pair<std::string_view, std::string_view>, 2> replacements{{
         {"\\coloneqq", ":="}, {"\\eqqcolon", "=:"}
     }};
@@ -639,6 +754,45 @@ std::string clean_layout_text(std::string_view raw) {
         }
     }
     return text;
+}
+
+bool only_placeholders(std::string_view text) {
+    constexpr std::array<std::string_view, 15> markers{
+        "&nbsp;", "&#160;", " ", "　", "。", "，", "、", "；", "：", "！", "？", "…", "—", "－", "·"
+    };
+    while (!text.empty()) {
+        const auto ch = static_cast<unsigned char>(text.front());
+        if (ch == '&' || ch >= 128) {
+            const auto found = std::ranges::find_if(markers, [&](auto marker) { return text.starts_with(marker); });
+            if (found != markers.end()) {
+                text.remove_prefix(found->size());
+                continue;
+            }
+        }
+        if (!std::isspace(ch) && !std::ispunct(ch)) return false;
+        text.remove_prefix(1);
+    }
+    return true;
+}
+
+void unmark_display_math(std::string& text) {
+    auto read = text.find("$$");
+    if (read == text.npos) return;
+    auto write = read;
+    auto opening = read;
+    while (opening != text.npos) {
+        const auto closing = text.find("$$", opening + 2);
+        if (closing == text.npos) break;
+        const auto prefix = opening - read;
+        const auto body = closing - opening - 2;
+        std::memmove(text.data() + write, text.data() + read, prefix);
+        std::memmove(text.data() + write + prefix, text.data() + opening + 2, body);
+        write += prefix + body;
+        read = closing + 2;
+        opening = text.find("$$", read);
+    }
+    std::memmove(text.data() + write, text.data() + read, text.size() - read);
+    text.resize(write + text.size() - read);
 }
 
 std::string layout_category(std::string_view category) {
@@ -744,10 +898,8 @@ struct TemporaryMarkdown {
 std::size_t layout_content_size(std::string_view raw) {
     const auto measure = [](std::string_view body, std::string_view category) -> std::size_t {
         auto text = trim(clean_layout_text(body));
-        static const std::regex table_tags(R"(</?(?:table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th)\b[^>]*>)", std::regex::icase);
-        if (category == "table" || std::regex_search(text, table_tags)) text = table_text(text);
-        static const std::regex placeholders(R"((?:[[:space:][:punct:]]|&nbsp;|&#160;| |　|。|，|、|；|：|！|？|…|—|－|·)*)");
-        if (std::regex_match(text, placeholders)) return 0;
+        if (category == "table" || has_table_tag(text)) text = table_text(text);
+        if (only_placeholders(text)) return 0;
         if (text == "[non-text]" || text == "[unreadable]" || text == "[image]" || text == "[figure]") return 0;
         if (text.starts_with('[') && text.find_first_not_of("[]0123456789+-.eE,， \t\r\n") == text.npos)
             return 0;
@@ -769,18 +921,19 @@ std::shared_ptr<RasterDocument> open_raster_document(const fs::path& path, std::
     const auto* mime = document_type(path);
     auto handle = std::make_shared<RasterDocument>();
     handle->set_store(store);
-    auto* ctx = handle->context.get();
     handle->fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (handle->fd < 0) {
         throw Failure(ErrorCode::page_count_failed, "could not open input file");
     }
     handle->filename = "/proc/self/fd/" + std::to_string(handle->fd);
     handle->mime = mime;
-    const auto document = handle->open(ctx, ErrorCode::page_count_failed);
+    RasterDocument::Lease reader(*handle, ErrorCode::page_count_failed);
+    auto* ctx = reader.context();
+    auto* document = reader.document(ErrorCode::page_count_failed);
     int count = 0;
     fz_var(count);
     fz_try(ctx) {
-        count = fz_count_pages(ctx, document.get());
+        count = fz_count_pages(ctx, document);
     }
     fz_catch(ctx) {
         throw Failure(ErrorCode::page_count_failed, fz_caught_message(ctx));
@@ -829,22 +982,55 @@ TemporaryDirectory::~TemporaryDirectory() {
     fs::remove_all(path_, error);
 }
 
-OutputFile::OutputFile(const fs::path& path) : disk_(parent_directory(path)) {
-    stream_.rdbuf()->pubsetbuf(nullptr, 0);
-    stream_.open(path, std::ios::binary | std::ios::trunc);
-    if (!stream_) throw Failure(ErrorCode::export_conversion_failed, "could not open staged output");
+OutputFile::OutputFile(const fs::path& path)
+    : disk_(parent_directory(path)), fd_(::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666)) {
+    if (fd_ < 0) fail_write("could not open staged output");
+}
+
+OutputFile::~OutputFile() {
+    if (fd_ >= 0) {
+        try {
+            close();
+        } catch (...) {
+            if (fd_ >= 0) ::close(fd_);
+        }
+    }
+}
+
+void OutputFile::fail_write(const char* message) {
+    if (errno == ENOSPC || errno == EDQUOT) throw DiskFull(message);
+    throw Failure(ErrorCode::export_conversion_failed, message);
 }
 
 void OutputFile::append(std::string_view data) {
-    disk_.grow(data.size());
-    stream_.write(data.data(), static_cast<std::streamsize>(data.size()));
-    if (!stream_) throw Failure(ErrorCode::export_conversion_failed, "could not write staged output");
-    disk_.consume(data.size());
+    if (fd_ < 0) throw Failure(ErrorCode::export_conversion_failed, "staged output is closed");
+    while (!data.empty()) {
+        const auto size = std::min(data.size(), buffer_.size() - buffered_);
+        disk_.ensure(buffered_ + size, kMiB);
+        std::memcpy(buffer_.data() + buffered_, data.data(), size);
+        buffered_ += size;
+        data.remove_prefix(size);
+        if (buffered_ == buffer_.size()) flush();
+    }
+}
+
+void OutputFile::flush() {
+    const char* data = buffer_.data();
+    auto remaining = std::exchange(buffered_, 0);
+    while (remaining) {
+        const auto written = ::write(fd_, data, remaining);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) fail_write("could not write staged output");
+        disk_.consume(written);
+        data += written;
+        remaining -= written;
+    }
 }
 
 void OutputFile::close() {
-    stream_.close();
-    if (!stream_) throw Failure(ErrorCode::export_conversion_failed, "could not close staged output");
+    flush();
+    if (::close(std::exchange(fd_, -1)) != 0) fail_write("could not close staged output");
+    disk_.release();
 }
 
 JsonArrayFile::JsonArrayFile(const fs::path& path, std::string_view prefix, std::string_view suffix)
@@ -902,7 +1088,6 @@ struct ResultWriter::Impl {
 
     void append_page(const PageResult& page, PageSize size) {
         auto& markdown = *markdown_file;
-        auto* ctx = document.context.get();
         Json blocks = Json::array();
         Json discarded = Json::array();
         const auto tags = layout_tags(page.markdown);
@@ -942,7 +1127,8 @@ struct ResultWriter::Impl {
             }
         } else {
             std::size_t image_index = 0;
-            std::optional<decltype(document.render_pixmap(ctx, page.page_index, stop))> pixmap;
+            std::optional<RasterDocument::Lease> reader;
+            std::optional<decltype(document.render_pixmap(*reader, page.page_index, stop))> pixmap;
             for (const auto& tag : tags) {
                 auto body = trim(clean_layout_text(tag.body));
                 const auto category = layout_category(tag.category);
@@ -953,14 +1139,14 @@ struct ResultWriter::Impl {
                             fs::create_directory(crop_dir);
                             images.emplace(stage->path() / "images.list");
                         }
-                        if (!pixmap) pixmap.emplace(document.render_pixmap(ctx, page.page_index, stop));
+                        if (!pixmap) pixmap.emplace(document.render_pixmap(reader.emplace(document), page.page_index, stop));
                         for (const auto& box : tag.boxes) {
                             if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
                             const auto filename = "p" + std::to_string(page.page_index + 1) +
                                                   "_" + std::to_string(image_index++) + ".png";
                             const auto name = std::string(kZipImages) + filename;
                             auto crop_path = crop_dir / filename;
-                            crop_png(ctx, pixmap->get(), box, crop_path);
+                            crop_png(reader->context(), pixmap->get(), box, crop_path);
                             images->append(filename + '\n');
                             ++image_count;
                             auto image = fields;
@@ -1000,10 +1186,9 @@ struct ResultWriter::Impl {
                     block = equation_block(std::move(body), options);
                 } else {
                     if (category.empty() || category == "text") {
-                        static const std::regex display_math(R"(\$\$([\s\S]*?)\$\$)");
                         if (!options.enable_table && lowercase(body).find("<table") != body.npos) body = table_text(body);
                         if (!options.enable_formula && options.model_version != "vlm")
-                            body = std::regex_replace(body, display_math, "$1");
+                            unmark_display_math(body);
                     }
                     block = text_block(std::move(body), options);
                 }
@@ -1119,8 +1304,9 @@ void parse_document(WindowManager& windows, RasterDocument& document, const Page
     if (!golden.empty()) manifest.emplace(golden / "manifest.json", prefix, "]}");
     std::uint32_t submitted = 0;
     std::uint32_t segment = 0;
+    const auto max_side = document.page_count > 1 ? VisionEncoder::kGlobalImageSize : kRasterSide;
     windows.parse(selected.total_count(), document.page_count, [&](std::uint32_t index) {
-        auto rgb = document.render(selected.page_at(index), stop);
+        auto rgb = document.render(selected.page_at(index), stop, max_side);
         if (!golden.empty()) {
             OutputFile image(golden / ("page_" + std::to_string(rgb.page_index) + ".ppm"));
             image.append("P6\n" + std::to_string(rgb.width) + " " + std::to_string(rgb.height) + "\n255\n");
@@ -1128,7 +1314,11 @@ void parse_document(WindowManager& windows, RasterDocument& document, const Page
             image.close();
         }
         return rgb;
-    }, [&](std::uint32_t start, const EngineLimits& limits) {
+    }, [&](std::uint32_t start, EngineLimits limits) {
+        if (max_side != kRasterSide) {
+            limits.raster_page_bytes = raster_rgb_bytes(max_side);
+            limits.carry_bytes = limits.carry_bytes / kPageRgbBytes * limits.raster_page_bytes;
+        }
         const auto plan = plan_document_segment(work_dir, limits, start + 1, selected.total_count() - start);
         document.set_store(plan.mupdf_store_bytes);
         ++segment;
@@ -1159,7 +1349,8 @@ namespace ucor {
 DocumentPages WindowManager::open_document(const std::filesystem::path& path, std::stop_token stop) {
     const auto plan = engine::plan_document_segment(".", {1, true, 0, 0, 0}, 0, 1);
     const auto document = engine::open_raster_document(path, plan.mupdf_store_bytes);
-    return {document->page_count, [document, stop](std::uint32_t index) { return document->render(index, stop); }};
+    const auto side = document->page_count > 1 ? VisionEncoder::kGlobalImageSize : engine::kRasterSide;
+    return {document->page_count, [document, stop, side](std::uint32_t index) { return document->render(index, stop, side); }};
 }
 
 void parse_local_document(WindowManager& windows, const std::filesystem::path& input,

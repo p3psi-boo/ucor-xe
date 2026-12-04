@@ -459,6 +459,15 @@ struct ZeBackend {
         }
         ordinal = static_cast<std::uint32_t>(found - groups.begin());
 
+        count = 0;
+        check(zeDeviceGetMemoryProperties(device, &count, nullptr), "zeDeviceGetMemoryProperties(count)");
+        std::vector<ze_device_memory_properties_t> memory(count);
+        for (auto& bank : memory) bank.stype = ZE_STRUCTURE_TYPE_DEVICE_MEMORY_PROPERTIES;
+        if (count) {
+            check(zeDeviceGetMemoryProperties(device, &count, memory.data()), "zeDeviceGetMemoryProperties");
+            for (const auto& bank : memory) device_memory += bank.totalSize;
+        }
+
         ze_context_desc_t context_desc{};
         context_desc.stype = ZE_STRUCTURE_TYPE_CONTEXT_DESC;
         ze_context_handle_t ctx = nullptr;
@@ -526,6 +535,7 @@ struct ZeBackend {
     ze_device_handle_t device = nullptr;
     ze_device_properties_t properties{};
     ze_device_compute_properties_t compute{};
+    std::uint64_t device_memory = 0;
     std::uint32_t driver_version = 0;
     std::uint32_t stepping = 0;
     std::uint32_t ordinal = 0;
@@ -688,7 +698,7 @@ ZeModule load_ze_module(const ZeBackend& ze, const Ocloc& ocloc, const std::file
 }
 
 bool optional_w4a8_kernel(std::string_view name) noexcept {
-    return name.starts_with("w4a8_") || name == "quantize_rows_i8" || name == "quantize_dual_rows_i8" ||
+    return name.starts_with("w4a8_") || name.starts_with("w2a8_") || name == "quantize_rows_i8" || name == "quantize_dual_rows_i8" ||
            name == "rms_norm_quantize_i8_batched";
 }
 
@@ -841,6 +851,7 @@ struct Runtime::Impl {
         CommandBuffer cl{nullptr, {}};
         ZeList ze;
         std::vector<StagingTransfer> transfers;
+        std::uint64_t last_used = 0;
 
         explicit operator bool() const noexcept { return cl || ze; }
 
@@ -1166,6 +1177,7 @@ struct Runtime::Impl {
     std::optional<Recording> recording;
     GraphStats stats;
     bool graphs_invalid = false;
+    std::uint64_t graph_clock = 0;
 };
 
 void Runtime::DeleteImpl::operator()(Impl* impl) const noexcept {
@@ -1347,7 +1359,13 @@ void Runtime::ensure_pools(const std::array<std::uint64_t, kDevicePoolCount>& ca
     }
     const auto max_allocation = impl_->ze ? impl_->ze->properties.maxMemAllocSize :
         device_info<cl_ulong>(impl_->device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
-    auto remaining = impl_->ze ? std::numeric_limits<std::uint64_t>::max() :
+    if (capacities == kV3W4PoolCapacities || capacities == kV3W2PoolCapacities) {
+        constexpr auto reserve = 16ULL << 20;
+        if (max_allocation < *std::ranges::max_element(capacities) + reserve) {
+            throw std::runtime_error("Arc A380 does not fit the largest v3 pool with 16 MiB of headroom");
+        }
+    }
+    auto remaining = impl_->ze ? impl_->ze->device_memory :
         device_info<cl_ulong>(impl_->device, CL_DEVICE_GLOBAL_MEM_SIZE);
     for (const auto capacity : capacities) {
         if (capacity == 0 || capacity > max_allocation || capacity > remaining ||
@@ -1671,7 +1689,8 @@ void Runtime::compile_kernel_dir(const std::filesystem::path& dir, std::string_v
     std::string w4a8_build_error;
     for (const auto& path : sources) {
         const auto file = path.filename();
-        const auto module_options = file == "xmx_gemm_f16.cl" || file == "sam_global_flash_attn.cl" ?
+        const auto module_options = file == "xmx_gemm_f16.cl" || file == "sam_global_flash_attn.cl" ||
+                                    file == "clip_flash_attn.cl" ?
             build_options + " -cl-intel-256-GRF-per-thread" : build_options;
 
         Program program;
@@ -1914,6 +1933,12 @@ Event Runtime::launch_kernel(std::string_view name, KernelId id, std::size_t loc
     }
 }
 
+Event Runtime::marker(std::span<const Event> wait) {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->validate_wait(wait);
+    return impl_->marker(wait);
+}
+
 bool Runtime::supports_command_buffer() const noexcept {
     return impl_ && (impl_->ze ? !impl_->profiling_enabled && !impl_->profiling :
                      static_cast<bool>(impl_->command_buffer));
@@ -1953,7 +1978,26 @@ bool Runtime::begin_record(const CommandBufferKey& key) {
             return false;
         }
     }
-    impl_->graphs.erase(key);
+    constexpr std::size_t max_llm_graphs = 10;
+    constexpr std::size_t max_vision_graphs = 10;
+    const bool llm = key.graph_kind < 10;
+    std::size_t count = 0;
+    auto oldest = impl_->graphs.end();
+    for (auto it = impl_->graphs.begin(); it != impl_->graphs.end(); ++it) {
+        if (it->first.model_tag == key.model_tag && (it->first.graph_kind < 10) == llm) {
+            ++count;
+            if (oldest == impl_->graphs.end() || it->second.last_used < oldest->second.last_used) {
+                oldest = it;
+            }
+        }
+    }
+    if (const auto existing = impl_->graphs.find(key); existing != impl_->graphs.end()) {
+        impl_->finish();
+        impl_->graphs.erase(existing);
+    } else if (count >= (llm ? max_llm_graphs : max_vision_graphs)) {
+        impl_->finish();
+        impl_->graphs.erase(oldest);
+    }
     impl_->recording.emplace(Impl::Recording{key, std::move(graph), {}});
     return true;
 }
@@ -1968,6 +2012,7 @@ bool Runtime::end_record() {
         (impl_->ze ? zeCommandListClose(recording->graph.ze.get()) == ZE_RESULT_SUCCESS
                    : impl_->command_buffer.finalize(recording->graph.cl.get()) == CL_SUCCESS)) {
         try {
+            recording->graph.last_used = ++impl_->graph_clock;
             impl_->graphs.emplace(recording->key, std::move(recording->graph));
             ++impl_->stats.records;
             return true;
@@ -1986,7 +2031,7 @@ void Runtime::execute_graph(const CommandBufferKey& key) {
     if (impl_->graphs_invalid) {
         throw std::out_of_range("Recorded graph was invalidated");
     }
-    const auto& graph = impl_->graphs.at(key);
+    auto& graph = impl_->graphs.at(key);
     if (impl_->ze) {
         auto& ze = *impl_->ze;
         impl_->sync_immediate();
@@ -2027,6 +2072,7 @@ void Runtime::execute_graph(const CommandBufferKey& key) {
             }
         }
     }
+    graph.last_used = ++impl_->graph_clock;
     ++impl_->stats.replays;
 }
 

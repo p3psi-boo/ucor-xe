@@ -95,7 +95,8 @@ LLM_WG64 __kernel void moe_gate_logits(__global const uchar *X_base, ulong X_off
 }
 
 static inline void route_top6(__global const float *logits, __global uint *ids, __global float *prob,
-                              __local float *maxima, __local float *totals, __local float *probabilities)
+                              __local float *maxima, __local float *totals,
+                              __local float *probabilities, __local uint *experts)
 {
     uint lid = get_local_id(0), sg = get_sub_group_id(), lane = get_sub_group_local_id();
     float logit = logits[lid];
@@ -108,18 +109,33 @@ static inline void route_top6(__global const float *logits, __global uint *ids, 
     if (!lane)
         totals[sg] = subtotal;
     barrier(CLK_LOCAL_MEM_FENCE);
-    probabilities[lid] = mass / sub_group_reduce_add(totals[lane]);
+    float candidate = mass / sub_group_reduce_add(totals[lane]);
+
+    for (uint rank = 0; rank < 6; ++rank) {
+        float high = sub_group_reduce_max(isnan(candidate) ? -INFINITY : candidate);
+        uint winner = sub_group_reduce_min(candidate == high ? lid : UINT_MAX);
+        if (!lane) {
+            probabilities[rank * 8 + sg] = high;
+            experts[rank * 8 + sg] = winner;
+        }
+        if (lid == winner)
+            candidate = -1.0f;
+    }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    if (lid == 0) {
-        for (uint slot = 0; slot < 6; ++slot) {
-            uint best = 0;
-            for (uint e = 1; e < 64; ++e)
-                if (probabilities[e] > probabilities[best])
-                    best = e;
-            ids[slot] = best;
-            prob[slot] = probabilities[best];
-            probabilities[best] = -1.0f;
+    if (sg == 0) {
+        uint at = lane;
+        for (uint rank = 0; rank < 6; ++rank) {
+            float p = probabilities[at];
+            uint expert = experts[at];
+            float best = sub_group_reduce_max(p);
+            uint winner = sub_group_reduce_min(p == best ? expert : UINT_MAX);
+            if (!lane) {
+                ids[rank] = winner == UINT_MAX ? 0 : winner;
+                prob[rank] = winner == UINT_MAX ? (rank == 0 ? candidate : -1.0f) : best;
+            }
+            if (winner != UINT_MAX && winner == expert)
+                at += 8;
         }
     }
 }
@@ -131,10 +147,11 @@ LLM_WG64 __kernel void moe_route_top6(__global const uchar *logits_base, ulong l
     size_t row = get_group_id(0);
     if (row >= T)
         return;
-    __local float maxima[8], totals[8], probabilities[64];
+    __local float maxima[8], totals[8], probabilities[6 * 8];
+    __local uint experts[6 * 8];
     route_top6((__global const float *)(logits_base + logits_off) + row * 64,
                (__global uint *)(ids_base + ids_off) + row * 6,
-               (__global float *)(prob_base + prob_off) + row * 6, maxima, totals, probabilities);
+               (__global float *)(prob_base + prob_off) + row * 6, maxima, totals, probabilities, experts);
 }
 
 LLM_WG64 __kernel void moe_bucket_top6(__global const uchar *ids_base, ulong ids_off,
@@ -386,11 +403,12 @@ LLM_WG64 __kernel void fp16_shared_down_route(HALF_IN(x), HALF_IN(w), HALF_OUT(s
                                               HALF_IN(logits), HALF_OUT(ids), HALF_OUT(prob))
 {
     uint group = get_group_id(0);
-    __local float maxima[8], totals[8], probabilities[64];
+    __local float maxima[8], totals[8], probabilities[6 * 8];
+    __local uint experts[6 * 8];
     __local half8 input[2 * 896 / 8];
     __local float2 ordered[8 * 32];
     if (group == DECODE_WIDTH / 8) {
-        route_top6(AT(const float, logits), AT(uint, ids), AT(float, prob), maxima, totals, probabilities);
+        route_top6(AT(const float, logits), AT(uint, ids), AT(float, prob), maxima, totals, probabilities, experts);
     } else {
         uint sg = get_sub_group_id(), lane = get_sub_group_local_id();
         uint col = group * 8 + sg;

@@ -349,7 +349,7 @@ struct InputFile {
     DiskReservation disk;
     FileDescriptor file;
     const std::uint64_t limit;
-    std::uint64_t size = 0, reserved = 0;
+    std::uint64_t size = 0;
     std::exception_ptr failure;
 
     InputFile(const fs::path& path, std::uint64_t maximum)
@@ -360,22 +360,18 @@ struct InputFile {
 
     void expect(std::uint64_t length) {
         if (length > limit) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
-        if (length > size && length - size > reserved) {
-            disk.grow(length - size - reserved);
-            reserved = length - size;
-        }
+        if (length > size) disk.ensure(length - size, 0);
     }
 
     bool append(const char* data, std::size_t length) noexcept {
         try {
             if (length > limit - size) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
-            expect(size + length);
+            disk.ensure(length, std::min(kMiB, limit - size));
             while (length) {
                 const auto count = ::write(*file, data, length);
                 if (count < 0 && errno == EINTR) continue;
                 if (count <= 0) fail_write();
                 size += count;
-                reserved -= count;
                 disk.consume(count);
                 data += count;
                 length -= count;
@@ -390,6 +386,7 @@ struct InputFile {
     void close() {
         if (failure) std::rethrow_exception(failure);
         if (::close(std::exchange(*file, -1)) != 0) fail_write();
+        disk.release();
     }
 
     [[noreturn]] static void fail_write() {

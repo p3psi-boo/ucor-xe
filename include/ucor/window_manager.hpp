@@ -48,11 +48,13 @@ struct WindowConfig {
     std::uint32_t pages_per_window = 2;
     std::uint32_t lookahead_pages = 1;
     std::uint32_t max_new_tokens = 4096;
-    std::uint32_t batch_pages = 15;
+    std::uint32_t batch_pages = 0;
     bool strict_serial = false;
     bool enable_speculative = true;
     NumericBackend numeric_backend = NumericBackend::W4A16;
     bool enable_command_buffer = true;
+
+    std::uint32_t batch_pages_for(const Model& model) const;
 };
 
 struct DocumentPages {

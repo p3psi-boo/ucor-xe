@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 namespace ucor {
 
@@ -20,6 +21,7 @@ struct VisionOutput {
 
 class VisionEncoder {
 public:
+    static constexpr std::uint32_t kMaxBatchViews = 8;
     static constexpr std::uint32_t kGlobalImageSize = 1024;
     static constexpr std::uint32_t kLocalImageSize = 640;
     static constexpr std::uint64_t kIm2colBytes =
@@ -33,11 +35,16 @@ public:
     VisionEncoder(Runtime& runtime, const Model& model);
     ~VisionEncoder();
 
+    void set_command_buffer_enabled(bool enabled) noexcept;
+    bool command_buffer_enabled() const noexcept;
     std::uint32_t max_token_count(std::uint32_t document_page_count) const;
     std::uint64_t transient_host_bytes(std::uint32_t document_page_count, bool golden) const;
     std::uint32_t token_count(const PageRgb8& page, std::uint32_t document_page_count) const;
     VisionOutput encode(const PageRgb8& page, std::uint32_t document_page_count, DeviceSpan output,
                         std::span<const Event> wait = {});
+
+    std::vector<VisionOutput> encode_batch(std::span<const PageRgb8> pages, std::uint32_t document_page_count,
+                                           std::span<const DeviceSpan> outputs, std::span<const Event> wait = {});
 
 private:
     struct Impl;

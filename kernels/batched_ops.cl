@@ -113,26 +113,30 @@ WG(64) __kernel void moe_swiglu_batched(IN(gate), IN(up), OUT(out), uint gathere
 static inline void bucket_top6(__global const uint *topk_ids, __global uint *bucket_offsets,
                                __global uint *bucket_src, __global uint *slot_remap,
                                __global uint *active_experts, __global uint *active_count,
-                               uint R, __local uchar *selected, __local uint *counts)
+                               uint R, __local uchar *selected, __local uint *totals)
 {
-    uint expert = get_local_id(0), jobs = R * 6;
-    for (uint job = expert; job < jobs; job += 64)
-        selected[job] = (uchar)topk_ids[job];
+    if (R > 768)
+        return;
+    uint expert = get_local_id(0), lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint jobs = R * 6, padded = (jobs + 7) & ~7u;
+    for (uint job = expert; job < padded; job += 64)
+        selected[job] = job < jobs ? (uchar)topk_ids[job] : (uchar)255;
     barrier(CLK_LOCAL_MEM_FENCE);
 
+    uchar8 needle = (uchar8)((uchar)expert);
     uint count = 0;
-    for (uint job = 0; job < jobs; ++job)
-        count += selected[job] == expert;
-    counts[expert] = count;
-    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint job = 0; job < padded; job += 8)
+        count += (uint)(popcount(as_ulong(vload8(0, selected + job) == needle)) >> 3);
 
-    uint start = 0;
-    uint active = 0;
-    for (uint e = 0; e < expert; ++e) {
-        start += counts[e];
-        if (active_experts)
-            active += counts[e] != 0;
-    }
+    uint packed = count | ((uint)(count != 0) << 16);
+    uint prefix = sub_group_scan_exclusive_add(packed);
+    uint total = sub_group_reduce_add(packed);
+    if (!lane)
+        totals[sg] = total;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    prefix += sub_group_reduce_add(lane < sg ? totals[lane] : 0u);
+
+    uint start = prefix & 65535u, active = prefix >> 16;
     if (active_experts) {
         if (count)
             active_experts[active] = expert;
@@ -143,10 +147,14 @@ static inline void bucket_top6(__global const uint *topk_ids, __global uint *buc
     if (expert == 63)
         bucket_offsets[64] = start + count;
     if (count != 0) {
-        for (uint job = 0; job < jobs; ++job) {
-            if (selected[job] == expert) {
-                bucket_src[start] = job / 6;
-                slot_remap[job] = start++;
+        for (uint job = 0; job < padded; job += 8) {
+            ulong matches = as_ulong(vload8(0, selected + job) == needle);
+            while (matches) {
+                uint shift = (uint)ctz(matches);
+                uint item = job + (shift >> 3);
+                bucket_src[start] = item / 6;
+                slot_remap[item] = start++;
+                matches &= ~(255ul << shift);
             }
         }
     }
@@ -156,18 +164,18 @@ WG(64) __kernel void moe_bucket_top6_batched(IN(topk_ids), OUT(bucket_offsets), 
                                             OUT(slot_remap), uint R)
 {
     __local uchar selected[768 * 6];
-    __local uint counts[64];
+    __local uint totals[8];
     bucket_top6(AT(const uint, topk_ids), AT(uint, bucket_offsets), AT(uint, bucket_src),
-                AT(uint, slot_remap), 0, 0, R, selected, counts);
+                AT(uint, slot_remap), 0, 0, R, selected, totals);
 }
 
 WG(64) __kernel void moe_bucket_compact_batched(IN(topk_ids), OUT(bucket_offsets), OUT(bucket_src),
                                                OUT(slot_remap), OUT(active_experts), OUT(active_count), uint R)
 {
     __local uchar selected[768 * 6];
-    __local uint counts[64];
+    __local uint totals[8];
     bucket_top6(AT(const uint, topk_ids), AT(uint, bucket_offsets), AT(uint, bucket_src),
-                AT(uint, slot_remap), AT(uint, active_experts), AT(uint, active_count), R, selected, counts);
+                AT(uint, slot_remap), AT(uint, active_experts), AT(uint, active_count), R, selected, totals);
 }
 
 WG(64) __kernel void moe_merge_add_residual_batched(IN(routed), IN(shared), IN(slot_remap),

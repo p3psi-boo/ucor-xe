@@ -4,11 +4,14 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <functional>
 #include <optional>
 #include <ranges>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace ucor {
@@ -200,16 +203,103 @@ struct Structure {
     }
 };
 
-struct Follower {
-    std::uint32_t page_id, slot_id;
-    std::uint64_t generation;
-    std::size_t position;
+Key mix(Key key) {
+    key = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    key = (key ^ (key >> 27)) * 0x94d049bb133111ebULL;
+    return key ^ (key >> 31);
+}
 
-    bool operator==(const Follower&) const = default;
+struct Follower {
+    std::uint32_t page_id, position, next;
+};
+
+struct FollowerIndex {
+    struct Bucket {
+        Key key = 0;
+        std::uint32_t head = 0;
+    };
+
+    std::vector<Bucket> buckets;
+    std::vector<Follower> refs;
+    std::size_t keys = 0;
+    std::uint32_t free = 0;
+
+    std::size_t slot(Key key) const {
+        const auto mask = buckets.size() - 1;
+        auto pos = mix(key) & mask;
+        while (buckets[pos].head && buckets[pos].key != key) pos = (pos + 1) & mask;
+        return pos;
+    }
+
+    std::uint32_t head(Key key) const {
+        return buckets.empty() ? 0 : buckets[slot(key)].head;
+    }
+
+    const Follower& at(std::uint32_t index) const { return refs[index - 1]; }
+
+    void recycle(std::uint32_t index) {
+        refs[index - 1].next = std::exchange(free, index);
+    }
+
+    void insert(Key key, std::uint32_t page_id, std::uint32_t position, bool weak) {
+        if (buckets.empty()) buckets.resize(8);
+        auto pos = slot(key);
+        if (!buckets[pos].head && (keys + 1) * 4 > buckets.size() * 3) {
+            std::vector<Bucket> larger(buckets.size() * 2);
+            buckets.swap(larger);
+            for (const auto bucket : larger) {
+                if (bucket.head) buckets[slot(bucket.key)] = bucket;
+            }
+            pos = slot(key);
+        }
+        auto& bucket = buckets[pos];
+        if (!bucket.head) ++keys;
+        const Follower ref{page_id, position, bucket.head};
+        if (free) {
+            const auto index = free;
+            free = at(index).next;
+            refs[index - 1] = ref;
+            bucket.head = index;
+        } else {
+            refs.push_back(ref);
+            bucket.head = refs.size();
+        }
+        bucket.key = key;
+        if (!weak) return;
+        auto index = bucket.head;
+        for (std::size_t count = 1; count < kWeakCandidates && index; ++count) index = at(index).next;
+        if (index && at(index).next) recycle(std::exchange(refs[index - 1].next, 0));
+    }
+
+    void erase(Key key, std::uint32_t page_id, std::uint32_t position) {
+        if (buckets.empty()) return;
+        auto hole = slot(key);
+        auto* link = &buckets[hole].head;
+        while (*link) {
+            auto& ref = refs[*link - 1];
+            if (ref.page_id == page_id && ref.position == position) {
+                const auto index = std::exchange(*link, ref.next);
+                recycle(index);
+                if (buckets[hole].head) return;
+                --keys;
+                const auto mask = buckets.size() - 1;
+                for (auto pos = (hole + 1) & mask; buckets[pos].head; pos = (pos + 1) & mask) {
+                    const auto home = mix(buckets[pos].key) & mask;
+                    if (((hole - home) & mask) < ((pos - home) & mask)) {
+                        buckets[hole] = buckets[pos];
+                        hole = pos;
+                    }
+                }
+                buckets[hole] = {};
+                return;
+            }
+            link = &ref.next;
+        }
+    }
 };
 
 struct Page {
-    Follower origin;
+    std::uint32_t slot_id = 0;
     std::vector<Token> tokens;
     Structure structure;
     bool completed = false;
@@ -221,9 +311,18 @@ struct Drafter::Impl {
     const Tokenizer& tokenizer;
     std::vector<std::optional<std::uint32_t>> slots;
     std::unordered_map<std::uint32_t, Page> pages;
-    std::unordered_map<Key, std::vector<Follower>> followers;
+    FollowerIndex followers;
+    struct Template {
+        std::array<Token, kMaxSuffix> tail{};
+        std::size_t size = 0;
+        std::string suffix;
+        Draft draft;
+    };
+    mutable std::array<Template, 512> templates;
+    std::vector<std::size_t> decoded_offsets;
+    std::string decoded_bytes;
+    std::bitset<LlmEngine::kVocabSize> needs_joint_decode;
     std::bitset<LlmEngine::kVocabSize> controls;
-    std::uint64_t generation = 0;
 
     explicit Impl(const Tokenizer& tok) : tokenizer(tok) {
         for (const auto id : {Tokenizer::kBosId, Tokenizer::kEosId, Token{2},
@@ -232,46 +331,79 @@ struct Drafter::Impl {
             const auto ids = tokenizer.encode(text);
             if (ids.size() == 1 && draftable(ids.front()) && tokenizer.decode(ids) == text) controls.set(ids.front());
         }
+        decoded_offsets.reserve(controls.size() + 1);
+        for (Token id = 0; id < static_cast<Token>(controls.size()); ++id) {
+            decoded_offsets.push_back(decoded_bytes.size());
+            if (!draftable(id)) continue;
+            const auto text = tokenizer.decode(std::span(&id, 1));
+            needs_joint_decode[id] = text.find("\xef\xbf\xbd") != text.npos;
+            decoded_bytes += text;
+        }
+        decoded_offsets.push_back(decoded_bytes.size());
+        constexpr std::array warmups{
+            std::pair{"</td>", "<td>"}, std::pair{"</td>", "</tr><tr><td>"},
+            std::pair{"</td", "><td>"}, std::pair{"</td", "></tr><tr><td>"},
+            std::pair{"</", "td>"}, std::pair{"</", "td><td>"},
+            std::pair{"</", "td></tr><tr><td>"}, std::pair{"</td><", "td>"},
+            std::pair{"</tr>", "<tr><td>"}, std::pair{"<tr>", "<td>"},
+            std::pair{R"(\left)", "("}, std::pair{"<BLOCK>", "</BLOCK>"},
+            std::pair{"$$", "\n"}, std::pair{"```", "\n"}
+        };
+        for (const auto& [prefix, suffix] : warmups) {
+            try {
+                const auto tail = tokenizer.encode(prefix);
+                if (!tail.empty() && tail.size() <= kMaxSuffix &&
+                    std::ranges::all_of(tail, [this](Token id) { return draftable(id); }))
+                    template_draft(tail, decode(tail), suffix);
+            } catch (const std::runtime_error&) {
+            }
+        }
     }
 
     bool draftable(Token id) const {
         return id >= 0 && id < static_cast<Token>(controls.size()) && !controls[id];
     }
 
-    void index(Page& page, std::size_t begin, bool insert) {
+    std::string_view piece(Token id) const {
+        return std::string_view(decoded_bytes).substr(decoded_offsets[id], decoded_offsets[id + 1] - decoded_offsets[id]);
+    }
+
+    std::string decode(std::span<const Token> ids) const {
+        if (ids.size() > 1 && std::ranges::any_of(ids, [this](Token id) { return needs_joint_decode[id]; }))
+            return tokenizer.decode(ids);
+        std::string text;
+        for (const auto id : ids) text += piece(id);
+        return text;
+    }
+
+    void index(std::uint32_t page_id, const Page& page, std::size_t begin, bool insert) {
         const std::span<const Token> tokens = page.tokens;
-        auto ref = page.origin;
-        for (std::size_t end = std::max(begin + 1, kWeakSuffix); end <= tokens.size(); ++end) {
+        const auto first = std::max(begin + 1, kWeakSuffix);
+        for (auto pos = first; pos <= tokens.size(); ++pos) {
+            const auto end = insert ? pos : tokens.size() - (pos - first);
             if (!draftable(tokens[end - 1]) || !draftable(tokens[end - 2])) continue;
-            ref.position = end;
             for (const auto length : {kWeakSuffix, kStrongSuffix}) {
                 if (end < length || !draftable(tokens[end - length])) break;
                 const auto key = suffix_key(tokens.subspan(end - length, length));
-                if (insert) {
-                    auto& refs = followers[key];
-                    if (length == kWeakSuffix && refs.size() == kWeakCandidates) refs.erase(refs.begin());
-                    refs.push_back(ref);
-                } else if (const auto found = followers.find(key); found != followers.end()) {
-                    const auto candidate = std::ranges::find(found->second | std::views::reverse, ref);
-                    if (candidate == found->second.rend()) continue;
-                    found->second.erase(std::prev(candidate.base()));
-                    if (found->second.empty()) followers.erase(found);
-                }
+                if (insert) followers.insert(key, page_id, end, length == kWeakSuffix);
+                else followers.erase(key, page_id, end);
             }
         }
     }
 
-    void append(Page& page, std::span<const Token> tokens) {
+    void append(std::uint32_t page_id, std::span<const Token> tokens) {
+        auto& page = pages.at(page_id);
         const auto begin = page.tokens.size();
         page.tokens.insert(page.tokens.end(), tokens.begin(), tokens.end());
-        index(page, begin, true);
+        index(page_id, page, begin, true);
         const auto control = std::ranges::find_if(tokens | std::views::reverse,
                                                  [this](Token id) { return !draftable(id); });
         if (control != tokens.rend()) {
             page.structure = {};
             tokens = tokens.last(tokens.end() - control.base());
         }
-        if (!tokens.empty()) page.structure.append(tokenizer.decode(tokens));
+        if (tokens.size() == 1) page.structure.append(piece(tokens.front()));
+        else if (!tokens.empty()) page.structure.append(decode(tokens));
     }
 
     Draft copy(std::span<const Token> tokens, std::uint32_t limit) const {
@@ -283,17 +415,35 @@ struct Drafter::Impl {
         return draft;
     }
 
+    Draft template_draft(std::span<const Token> tail, std::string text, std::string_view suffix) const {
+        auto key = Key{0};
+        for (const auto token : tail) key = mix(key ^ static_cast<Key>(token));
+        auto& entry = templates[(key ^ std::hash<std::string_view>{}(suffix)) % templates.size()];
+        if (entry.size == tail.size() && entry.suffix == suffix &&
+            std::ranges::equal(std::span(entry.tail).first(entry.size), tail))
+            return entry.draft;
+        text += suffix;
+        const auto encoded = tokenizer.encode(text);
+        Draft draft;
+        if (encoded.size() > tail.size() && std::ranges::equal(std::span{encoded}.first(tail.size()), tail))
+            draft = copy(std::span{encoded}.subspan(tail.size()), Draft{}.ids.size());
+        if (suffix.size() <= 256) {
+            entry.suffix = suffix;
+            std::ranges::copy(tail, entry.tail.begin());
+            entry.size = tail.size();
+            entry.draft = draft;
+        }
+        return draft;
+    }
+
     DraftProposal lookup(std::span<const Token> tail, std::uint32_t page_id,
                          std::size_t seed, std::uint32_t limit) const {
         if (tail.size() < seed) return {};
-        const auto found = followers.find(suffix_key(tail.last(seed)));
-        if (found == followers.end()) return {};
         DraftProposal best;
-        for (const auto& ref : found->second | std::views::reverse) {
-            const auto page = pages.find(ref.page_id);
-            if (page == pages.end() || page->second.origin.generation != ref.generation) continue;
-            const std::span<const Token> tokens = page->second.tokens;
-            const auto length = std::min(ref.position, tail.size());
+        for (auto index = followers.head(suffix_key(tail.last(seed))); index; index = followers.at(index).next) {
+            const auto& ref = followers.at(index);
+            const std::span<const Token> tokens = pages.at(ref.page_id).tokens;
+            const auto length = std::min<std::size_t>(ref.position, tail.size());
             if (length <= best.match_len || ref.position >= tokens.size() || !draftable(tokens[ref.position])) continue;
             auto match = seed;
             if (seed == kStrongSuffix) {
@@ -323,22 +473,24 @@ struct Drafter::Impl {
         if (next_id) window[size++] = *next_id;
         const std::span<const Token> tail(window.data(), size);
         if (auto proposal = lookup(tail, *page_id, kStrongSuffix, limit); proposal.draft.count) return proposal;
-        if (!tail.empty()) {
-            auto text = tokenizer.decode(tail);
+        if (!tail.empty() && (next_id || !page.structure.closers.empty())) {
+            auto text = decode(tail);
             auto suffix = [&] {
                 if (!next_id) return page.structure.completion(text);
+                const auto next = piece(*next_id);
+                if (page.structure.pending.empty() && next.find_first_of("<\\$") == next.npos)
+                    return page.structure.continuation(text);
                 auto structure = page.structure;
-                structure.append(tokenizer.decode(tail.last(1)));
+                structure.append(next);
                 return structure.continuation(text);
             }();
             if (!suffix.empty()) {
-                text += suffix;
-                const auto encoded = tokenizer.encode(text);
-                if (encoded.size() > tail.size() && std::ranges::equal(std::span{encoded}.first(tail.size()), tail)) {
-                    if (auto draft = copy(std::span{encoded}.subspan(tail.size()), limit); draft.count) {
-                        return {draft, kWeakSuffix, structure_template};
-                    }
+                auto draft = template_draft(tail, std::move(text), suffix);
+                if (draft.count > limit) {
+                    draft.count = limit;
+                    std::fill(draft.ids.begin() + limit, draft.ids.end(), 0);
                 }
+                if (draft.count) return {draft, kWeakSuffix, structure_template};
             }
         }
         return next_id ? lookup(tail, *page_id, kWeakSuffix, limit) : DraftProposal{};
@@ -351,30 +503,29 @@ Drafter::~Drafter() = default;
 
 std::uint64_t Drafter::page_host_bytes(std::uint32_t max_tokens, std::size_t max_text_bytes) noexcept {
     constexpr auto node_links = 3 * sizeof(void*);
-    constexpr auto index_entry = sizeof(std::pair<const Key, std::vector<Follower>>) + node_links;
-    return sizeof(Page) + node_links +
-           std::uint64_t{max_tokens} * (3 * sizeof(Token) + 2 * (index_entry + 3 * sizeof(Follower))) +
+    constexpr auto index_entry = 4 * sizeof(FollowerIndex::Bucket) + 3 * sizeof(Follower);
+    return sizeof(Page) + node_links + 8 * sizeof(FollowerIndex::Bucket) +
+           std::uint64_t{max_tokens} * (3 * sizeof(Token) + 2 * index_entry) +
            max_text_bytes * (sizeof(std::string) + sizeof(Structure::Rows)) + 2 * max_text_bytes;
 }
 
 void Drafter::clear_history() {
     std::ranges::fill(impl_->slots, std::nullopt);
     decltype(impl_->pages){}.swap(impl_->pages);
-    decltype(impl_->followers){}.swap(impl_->followers);
+    impl_->followers = {};
 }
 
 void Drafter::reset_document(std::uint32_t max_slots) {
     clear_history();
     impl_->slots.assign(max_slots, std::nullopt);
-    impl_->generation = 0;
 }
 
 void Drafter::init_slot(std::uint32_t slot_id, std::uint32_t page_id) {
     clear_slot(slot_id);
     auto& s = *impl_;
     auto& page = s.pages[page_id];
-    s.index(page, 0, false);
-    page = Page{{page_id, slot_id, ++s.generation, 0}, {}, {}, false};
+    s.index(page_id, page, 0, false);
+    page = Page{slot_id, {}, {}, false};
     s.slots.at(slot_id) = page_id;
 }
 
@@ -383,14 +534,24 @@ void Drafter::publish_completed_page(std::uint32_t page_id, std::span<const Toke
     auto [it, inserted] = s.pages.try_emplace(page_id);
     auto& page = it->second;
     if (page.completed) return;
-    if (inserted) page.origin = {page_id, static_cast<std::uint32_t>(s.slots.size()), ++s.generation, 0};
+    if (inserted) page.slot_id = s.slots.size();
     if (!std::ranges::equal(page.tokens, tokens)) {
-        s.index(page, 0, false);
+        s.index(page_id, page, 0, false);
         page.tokens.assign(tokens.begin(), tokens.end());
-        s.index(page, 0, true);
+        s.index(page_id, page, 0, true);
     }
     page.structure = {};
     page.completed = true;
+}
+
+void Drafter::prune_history(std::uint32_t first_page) {
+    auto& s = *impl_;
+    std::erase_if(s.pages, [&](const auto& entry) {
+        const auto& [page_id, page] = entry;
+        if (page_id >= first_page || !page.completed) return false;
+        s.index(page_id, page, 0, false);
+        return true;
+    });
 }
 
 Draft Drafter::propose(std::uint32_t slot_id, std::uint32_t limit) const {
@@ -404,7 +565,7 @@ DraftProposal Drafter::propose_after(std::uint32_t slot_id, Token next_id, std::
 void Drafter::commit(std::uint32_t slot_id, std::span<const Token> confirmed_tokens) {
     if (confirmed_tokens.empty()) return;
     auto& s = *impl_;
-    s.append(s.pages.at(s.slots.at(slot_id).value()), confirmed_tokens);
+    s.append(s.slots.at(slot_id).value(), confirmed_tokens);
 }
 
 void Drafter::rollback(std::uint32_t slot_id, std::size_t committed_len) {
@@ -413,12 +574,12 @@ void Drafter::rollback(std::uint32_t slot_id, std::size_t committed_len) {
     if (!page_id) return;
     auto& page = s.pages.at(*page_id);
     if (committed_len >= page.tokens.size()) return;
-    s.index(page, committed_len, false);
+    s.index(*page_id, page, committed_len, false);
     page.tokens.resize(committed_len);
     page.structure = {};
     const auto boundary = std::ranges::find_if(page.tokens | std::views::reverse,
                                                [&](Token id) { return !s.draftable(id); });
-    page.structure.append(s.tokenizer.decode(std::span{boundary.base(), page.tokens.end()}));
+    page.structure.append(s.decode(std::span{boundary.base(), page.tokens.end()}));
 }
 
 void Drafter::clear_slot(std::uint32_t slot_id) {
@@ -426,8 +587,8 @@ void Drafter::clear_slot(std::uint32_t slot_id) {
     auto& page_id = s.slots.at(slot_id);
     if (!page_id) return;
     const auto page = s.pages.find(*page_id);
-    if (page != s.pages.end() && page->second.origin.slot_id == slot_id && !page->second.completed) {
-        s.index(page->second, 0, false);
+    if (page != s.pages.end() && page->second.slot_id == slot_id && !page->second.completed) {
+        s.index(*page_id, page->second, 0, false);
         s.pages.erase(page);
     }
     page_id.reset();
