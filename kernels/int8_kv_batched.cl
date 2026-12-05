@@ -50,29 +50,44 @@ static inline void write_kv_head(__global const half *q_in, __global const half 
     q_out[at + i + 64] = query.y;
     float2 key = convert_float2(rope_pair(k_in + at, i, cos_half, sin_half));
     __global const half *v = v_in + at;
-    float2 value = packed4 ? vload_half2(i, v) : (float2)((float)v[i], (float)v[i + 64]);
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
     if (packed4) {
+        float2 value = vload_half2(i, v);
         rotated_key[i] = key.x;
         rotated_key[i + 64] = key.y;
-    }
-    uint lane = get_sub_group_local_id();
-    float kmax = sub_group_reduce_max(fmax(fabs(key.x), fabs(key.y)));
-    float vmax = sub_group_reduce_max(fmax(fabs(value.x), fabs(value.y)));
-    if (!lane)
-        maxima[get_sub_group_id()] = (float2)(kmax, vmax);
-    barrier(CLK_LOCAL_MEM_FENCE);
-    half ks = kv_scale(sub_group_reduce_max(maxima[lane].x), packed4 ? 7.0f : 127.0f);
-    half vs = kv_scale(sub_group_reduce_max(maxima[lane].y), packed4 ? 7.0f : 127.0f);
-    if (!i) {
-        size_t scale_at = slot * (packed4 ? 10 : 16) + head;
-        kscale_layer[scale_at] = ks;
-        vscale_layer[scale_at] = vs;
-    }
-    if (packed4) {
+        float key_lo = sub_group_reduce_max(fabs(key.x));
+        float key_hi = sub_group_reduce_max(fabs(key.y));
+        float value_max = sub_group_reduce_max(fmax(fabs(value.x), fabs(value.y)));
+        if (!lane) {
+            maxima[sg] = (float2)(key_lo, key_hi);
+            maxima[8 + sg] = (float2)(value_max, 0.0f);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        uint group = i >> 4, ksg = (group & 1) * 4, vsg = group * 2;
+        float2 kmax = fmax(fmax(maxima[ksg], maxima[ksg + 1]), fmax(maxima[ksg + 2], maxima[ksg + 3]));
+        half ks = kv_scale(group < 2 ? kmax.x : kmax.y, 7.0f);
+        half vs = kv_scale(fmax(maxima[8 + vsg].x, maxima[9 + vsg].x), 7.0f);
+        if (!(i & 15)) {
+            size_t scale_at = (slot * 10 + head) * 4 + group;
+            kscale_layer[scale_at] = ks;
+            vscale_layer[scale_at] = vs;
+        }
         size_t dst = (slot * 10 + head) * 64 + i;
         k_layer[dst] = pack_kv4(vload2(i, rotated_key), ks);
         v_layer[dst] = pack_kv4(value, vs);
     } else {
+        float2 value = (float2)((float)v[i], (float)v[i + 64]);
+        float kmax = sub_group_reduce_max(fmax(fabs(key.x), fabs(key.y)));
+        float vmax = sub_group_reduce_max(fmax(fabs(value.x), fabs(value.y)));
+        if (!lane)
+            maxima[sg] = (float2)(kmax, vmax);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        half ks = kv_scale(sub_group_reduce_max(maxima[lane].x), 127.0f);
+        half vs = kv_scale(sub_group_reduce_max(maxima[lane].y), 127.0f);
+        if (!i) {
+            kscale_layer[slot * 16 + head] = ks;
+            vscale_layer[slot * 16 + head] = vs;
+        }
         uchar2 k8 = as_uchar2(kv_quantize(key, ks, 127.0f)), v8 = as_uchar2(kv_quantize(value, vs, 127.0f));
         size_t dst = (slot * 10 + head) * 128 + i;
         k_layer[dst] = k8.x;
@@ -140,7 +155,7 @@ WG(64) __kernel void page2d_rope_write_kv_int4(IN(q_in), IN(k_in), IN(v_in), IN(
                                               OUT(kscale_layer), OUT(vscale_layer), OUT(index_k_layer),
                                               IN(block_table), IN(rows_meta), uint R)
 {
-    __local float2 maxima[8];
+    __local float2 maxima[16];
     __local float rotated_key[128];
     page2d_rope_write_kv(AT(const half, q_in), AT(const half, k_in), AT(const half, v_in),
                     AT(const half, index_k_in), AT(half, q_out), AT(uchar, k4_layer), AT(uchar, v4_layer),
@@ -244,7 +259,7 @@ WG(64) __kernel void dash_kv_fused_int4(IN(q_in), IN(k_in), IN(v_in), IN(index_q
                                         OUT(k4_layer), OUT(v4_layer), OUT(kscale_layer), OUT(vscale_layer),
                                         OUT(index_k_layer), IN(block_table), IN(rows_meta), uint R, float rms_eps)
 {
-    __local float2 partials[8];
+    __local float2 partials[16];
     __local float rotated_key[128];
     dash_kv_fused(AT(const half, q_in), AT(const half, k_in), AT(const half, v_in),
                     AT(const float, index_q_in), AT(const half, index_k_in), AT(const half, dash_q_norm_w),
@@ -326,7 +341,44 @@ WG(32) __kernel void kbar_update_blocks_v3(IN(index_k_layer), OUT(kbar_layer), I
 
 #pragma OPENCL FP_CONTRACT OFF
 
-static inline void dash_route(__global const float *index_q, __global const float *kbar,
+static inline __attribute__((always_inline)) void dash_top(uint visible_blocks, uint columns,
+                            __local const float *block_scores, __local float *top_scores, __local uint *top_ids)
+{
+    uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
+    uint active = (visible_blocks + 127) / 128;
+    uint first = sg + 16 * lane;
+    float16 values;
+    #pragma unroll
+    for (uint i = 0; i < columns; ++i) {
+        uint lb = first + 128 * i;
+        values[i] = lb < visible_blocks ? block_scores[lb] : -INFINITY;
+    }
+    for (uint rank = 0; rank < 16; ++rank) {
+        float high = -INFINITY;
+        uint best = UINT_MAX;
+        #pragma unroll
+        for (uint i = 0; i < columns; ++i) {
+            if (i < active && values[i] > high) {
+                high = values[i];
+                best = first + 128 * i;
+            }
+        }
+        float top = sub_group_reduce_max(high);
+        uint id = sub_group_reduce_min(high == top ? best : UINT_MAX);
+        if (!lane) {
+            top_scores[rank * 16 + sg] = top;
+            top_ids[rank * 16 + sg] = id;
+        }
+        if (id == UINT_MAX)
+            break;
+        #pragma unroll
+        for (uint i = 0; i < columns; ++i)
+            if (i < active && id == first + 128 * i)
+                values[i] = -INFINITY;
+    }
+}
+
+static inline __attribute__((always_inline)) void dash_route(__global const float *index_q, __global const float *kbar,
                               __global const uint *block_table, __global const uint *allow_mask,
                               __global const uint4 *rows_meta, __global int *routed_ids,
                               __global float *routed_bias, uint R, uint capacity, __local float *block_scores,
@@ -339,14 +391,14 @@ static inline void dash_route(__global const float *index_q, __global const floa
     uint lane = get_sub_group_local_id(), sg = get_sub_group_id();
     uint4 meta = rows_meta[row];
     bool slot_valid = capacity == 1024 || meta.s0 < 64;
-    uint visible = slot_valid ? min(meta.s1 >> 5, capacity) : 0;
+    uint visible_blocks = slot_valid ? min(meta.s1 >> 5, capacity) : 0;
     __global const uint *blocks = block_table + (slot_valid ? meta.s0 * capacity : 0);
     __global const uint *bits = allow_mask + row * (capacity / 32);
     __global int *ids = routed_ids + row * 12;
     __global float *bias = routed_bias + row * 12;
     float16 query = vload16(lane, index_q + row * 128);
 
-    for (uint lb = sg; lb < visible; lb += 16) {
+    for (uint lb = sg; lb < visible_blocks; lb += 16) {
         uint phys = blocks[lb];
         bool valid = (capacity == 1024 ? phys != UINT_MAX : phys < capacity) && ((bits[lb >> 5] >> (lb & 31)) & 1);
         float partial = 0.0f;
@@ -362,36 +414,10 @@ static inline void dash_route(__global const float *index_q, __global const floa
     }
     barrier(CLK_LOCAL_MEM_FENCE);
 
-    uint first = sg + 16 * lane;
-    float16 values;
-    #pragma unroll
-    for (uint i = 0; i < capacity / 128; ++i) {
-        uint lb = first + 128 * i;
-        values[i] = lb < visible ? block_scores[lb] : -INFINITY;
-    }
-    for (uint rank = 0; rank < 16; ++rank) {
-        float high = -INFINITY;
-        uint best = UINT_MAX;
-        #pragma unroll
-        for (uint i = 0; i < capacity / 128; ++i) {
-            if (values[i] > high) {
-                high = values[i];
-                best = first + 128 * i;
-            }
-        }
-        float top = sub_group_reduce_max(high);
-        uint id = sub_group_reduce_min(high == top ? best : UINT_MAX);
-        if (!lane) {
-            top_scores[rank * 16 + sg] = top;
-            top_ids[rank * 16 + sg] = id;
-        }
-        if (id == UINT_MAX)
-            break;
-        #pragma unroll
-        for (uint i = 0; i < capacity / 128; ++i)
-            if (id == first + 128 * i)
-                values[i] = -INFINITY;
-    }
+    if (visible_blocks <= 128)
+        dash_top(visible_blocks, 1, block_scores, top_scores, top_ids);
+    else
+        dash_top(visible_blocks, capacity / 128, block_scores, top_scores, top_ids);
     barrier(CLK_LOCAL_MEM_FENCE);
 
     if (sg == 0) {
@@ -470,17 +496,18 @@ static inline float softmax_weight(float score, float top)
     return score == top ? 1.0f : exp(score - top);
 }
 
-static inline float16 sr_swa_load(__global const uchar *v, uint lane, bool packed4)
+static inline __attribute__((always_inline)) float16 sr_swa_load(__global const uchar *v, uint lane, bool packed4)
 {
     if (!packed4)
         return convert_float16(vload16(lane, (__global const char *)v));
     uchar8 bytes = vload8(lane, v);
-    uchar16 fields = shuffle2(bytes & (uchar8)(15), bytes >> 4,
-        (uchar16)(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15));
-    return convert_float16(convert_int16(fields ^ (uchar16)(8)) - 8);
+    uchar8 lo = as_uchar8(as_char8((uchar8)(bytes << 4)) >> 4);
+    uchar8 hi = as_uchar8(as_char8(bytes) >> 4);
+    ushort8 fields = convert_ushort8(lo) | (convert_ushort8(hi) << 8);
+    return convert_float16(as_char16(fields));
 }
 
-static inline void sr_swa_block(__global const uchar *k, __global const uchar *v,
+static inline __attribute__((always_inline)) void sr_swa_block(__global const uchar *k, __global const uchar *v,
                                      __global const half *ks, __global const half *vs,
                                      size_t slot, uint head, uint length, float bias, bool packed4,
                                      float16 q, __local float *logits, float16 *weighted,
@@ -492,7 +519,8 @@ static inline void sr_swa_block(__global const uchar *k, __global const uchar *v
         float partial = 0.0f;
         if (t < length) {
             size_t at = ((slot + t) * 10 + head) * (packed4 ? 64 : 128);
-            float scale = (float)ks[(slot + t) * (packed4 ? 10 : 16) + head];
+            float scale = packed4 ? (float)ks[((slot + t) * 10 + head) * 4 + (lane >> 1)]
+                                  : (float)ks[(slot + t) * 16 + head];
             float16 key = sr_swa_load(k + at, lane, packed4) * scale;
             partial = dot(q.s0123, key.s0123) + dot(q.s4567, key.s4567)
                     + dot(q.s89ab, key.s89ab) + dot(q.scdef, key.scdef);
@@ -521,16 +549,18 @@ static inline void sr_swa_block(__global const uchar *k, __global const uchar *v
             continue;
         float weight = sub_group_broadcast(weights[i], sg);
         size_t at = ((slot + t) * 10 + head) * (packed4 ? 64 : 128);
-        float scale = 0.0f;
-        if (!lane)
-            scale = (float)vs[(slot + t) * (packed4 ? 10 : 16) + head];
-        scale = sub_group_broadcast(scale, 0);
+        float scale;
+        if (packed4) {
+            scale = (float)vs[((slot + t) * 10 + head) * 4 + (lane >> 1)];
+        } else {
+            scale = sub_group_broadcast(lane ? 0.0f : (float)vs[(slot + t) * 16 + head], 0);
+        }
         acc = fma(weight, sr_swa_load(v + at, lane, packed4) * scale, acc);
     }
     *weighted = acc;
 }
 
-static inline float2 sr_swa_partition(__global const half *q, __global const uchar *k,
+static inline __attribute__((always_inline)) float2 sr_swa_partition(__global const half *q, __global const uchar *k,
                                            __global const uchar *v, __global const half *ks,
                                            __global const half *vs, __global const uint *blocks,
                                            __global const int *ids, __global const float *biases,
@@ -692,7 +722,7 @@ static inline void copy_splice_kv(__global uint *k, __global uint *v, __global u
     }
     __global uint *index = index_k;
     index[dst * 64 + lid] = index[src * 64 + lid];
-    uint scales = packed4 ? 5 : 8;
+    uint scales = packed4 ? 20 : 8;
     if (lid < scales) {
         __global uint *ks = kscale, *vs = vscale;
         ks[dst * scales + lid] = ks[src * scales + lid];

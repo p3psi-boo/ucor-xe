@@ -54,9 +54,7 @@ constexpr U kIdentityRows = std::max(kMaxPrefillRows, E::kPhysicalBlocks);
 constexpr U kSpliceRows = E::kLocalTokens + E::kBlockSize + VisionEncoder::kGlobalTokens + 1;
 constexpr U kNoPage = UINT32_MAX;
 constexpr U kNoBlock = UINT32_MAX;
-constexpr U kV2BatchSlots = 16;
 constexpr U kAttentionSplits = 4;
-constexpr std::array<U, 10> kGraphRows{1, 2, 4, 8, 12, 16, 24, 32, 48, 64};
 
 constexpr bool use_int8_attention_splitk(U rows) {
     return rows <= kV2BatchSlots;
@@ -70,14 +68,14 @@ constexpr std::array kHostPlaneBlockBytes{
     E::kIndexKvRowBytes
 };
 constexpr std::array kV3HostPlaneBlockBytes{
-    E::kBlockSize * kV3KvScaleCols * (E::kHeadDim / 2),
+    E::kBlockSize * kV3KvHeads * (E::kHeadDim / 2),
     E::kBlockSize * kV3KvScaleCols * 2,
-    E::kBlockSize * kV3KvScaleCols * (E::kHeadDim / 2),
+    E::kBlockSize * kV3KvHeads * (E::kHeadDim / 2),
     E::kBlockSize * kV3KvScaleCols * 2,
     E::kBlockSize * E::kHeadDim * 2,
     E::kIndexKvRowBytes
 };
-static_assert(kV3HostPlaneBlockBytes == std::array<U, 6>{20480, 640, 20480, 640, 8192, 512});
+static_assert(kV3HostPlaneBlockBytes == std::array<U, 6>{20480, 2560, 20480, 2560, 8192, 512});
 static_assert(kernels::sr_swa_int8_splitk_scratch_bytes(kV3BatchSlots, kAttentionSplits) == 1331200);
 constexpr auto kGlobalVisionBytes = std::uint64_t{VisionEncoder::kGlobalTokens} * E::kMainKvRowBytes;
 constexpr std::size_t kEmbedStagingBytes = kMaxPrefillRows * E::kMainKvRowBytes;
@@ -325,12 +323,8 @@ constexpr auto kV2WorkspaceEnd = V2Workspace(LlmWorkspace(kV2P3WorkspaceOff).p3_
 static_assert(kV2WorkspaceEnd <= kV2PoolCapacities[3] - kV2P3Im2ColReserve);
 constexpr auto kV3WorkspaceEnd = V2Workspace(LlmWorkspace(kV3P3WorkspaceOff, true).p3_end, true).end;
 static_assert(kV3WorkspaceEnd <= kV3P3Im2ColOff &&
-              kV3P3Im2ColOff + VisionEncoder::kIm2colBytes <= kV3W4PoolCapacities[3] &&
-              kV3P3Im2ColOff + VisionEncoder::kIm2colBytes <= kV3W2PoolCapacities[3]);
-static_assert(kV3W4K4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W4PoolCapacities[1] &&
-              kV3W4V4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W4PoolCapacities[2] &&
-              kV3W2K4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W2PoolCapacities[1] &&
-              kV3W2V4Off + kV3K4PlaneBytes + kV3KvScalePlaneBytes <= kV3W2PoolCapacities[2]);
+              kV3P3Im2ColOff + VisionEncoder::kIm2colBytes <= kV3PoolCapacities[3]);
+static_assert(kV3KScaleEnd <= kV3PoolCapacities[1] && kV3VScaleEnd <= kV3PoolCapacities[2]);
 static_assert(sizeof(BatchSlotState::image_block_mask) == (kV3KvBlocks / 32) * sizeof(U));
 
 struct V2Slot {
@@ -454,11 +448,10 @@ struct LlmEngine::Impl : LlmWorkspace {
           runtime(rt), model(m), v2(p3_end, m.is_v3()) {
         if (model.has_batched_kv()) {
             if (model.has_int4_kv()) {
-                const bool w2 = model.moe_bits() == 2;
-                key_cache = {1, w2 ? kV3W2K4Off : kV3W4K4Off, kV3K4PlaneBytes};
-                value_cache = {2, w2 ? kV3W2V4Off : kV3W4V4Off, kV3K4PlaneBytes};
-                key_scale = {1, w2 ? kV3W2KScaleOff : kV3W4KScaleOff, kV3KvScalePlaneBytes};
-                value_scale = {2, w2 ? kV3W2VScaleOff : kV3W4VScaleOff, kV3KvScalePlaneBytes};
+                key_cache = {1, kV3K4Off, kV3K4PlaneBytes};
+                value_cache = {2, kV3V4Off, kV3K4PlaneBytes};
+                key_scale = {1, kV3KScaleOff, kV3KvScalePlaneBytes};
+                value_scale = {2, kV3VScaleOff, kV3KvScalePlaneBytes};
                 index_cache = {3, kV3IndexKOff, kV3IndexKEnd - kV3IndexKOff};
                 kbar_cache = {3, kV3KBarOff, kV3KBarEnd - kV3KBarOff};
                 if (model.pool_weight_bytes(PoolId::P1) != key_cache.byte_offset ||
@@ -918,18 +911,10 @@ struct LlmEngine::Impl : LlmWorkspace {
     void emit_v2_layers(U rows, U block_count, bool prefill) {
         const bool w4a8 = backend == NumericBackend::W4A8;
         const bool soa = model.has_soa_weights();
-        const bool w2 = model.moe_bits() == 2;
         const bool kv4 = model.has_int4_kv();
-        const bool wide = rows > 8;
-        const auto a8_add = wide
-            ? (soa ? kernels::w4a8_soa_batched_xmx_add_wide : kernels::w4a8_batched_xmx_add_wide)
-            : (soa ? kernels::w4a8_soa_batched_xmx_add : kernels::w4a8_batched_xmx_add);
-        const auto a8_gemm = wide
-            ? (soa ? kernels::w4a8_soa_batched_xmx_wide : kernels::w4a8_batched_xmx_wide)
-            : (soa ? kernels::w4a8_soa_batched_xmx : kernels::w4a8_batched_xmx);
-        const auto a8_gateup = wide
-            ? (soa ? kernels::w4a8_soa_fused_gateup_swiglu_wide : kernels::w4a8_fused_gateup_swiglu_wide)
-            : (soa ? kernels::w4a8_soa_fused_gateup_swiglu_batched : kernels::w4a8_fused_gateup_swiglu_batched);
+        const auto a8_add = soa ? kernels::w4a8_soa_batched_xmx_add : kernels::w4a8_batched_xmx_add;
+        const auto a8_gemm = soa ? kernels::w4a8_soa_batched_xmx : kernels::w4a8_batched_xmx;
+        const auto a8_gateup = soa ? kernels::w4a8_soa_fused_gateup_swiglu_batched : kernels::w4a8_fused_gateup_swiglu_batched;
         const auto a16_add = soa ? kernels::w4_soa_batched_xmx_add : kernels::w4_batched_xmx_add;
         const auto normalize = [&](DeviceSpan weight) {
             if (w4a8) {
@@ -1000,8 +985,7 @@ struct LlmEngine::Impl : LlmWorkspace {
             const DeviceSpan pool{pool_id, 0, runtime.pool(pool_id).byte_size};
             const auto& [gate_offsets, up_offsets, down_offsets] = expert_offsets[layer];
             if (w4a8) {
-                (w2 ? kernels::w2a8_soa_moe_compact_gateup_swiglu
-                    : soa ? kernels::w4a8_soa_moe_compact_gateup_swiglu : kernels::w4a8_moe_compact_gateup_swiglu)(runtime, v2.a8, v2.a_scale, pool, gate_offsets, up_offsets,
+                (soa ? kernels::w4a8_soa_moe_compact_gateup_swiglu : kernels::w4a8_moe_compact_gateup_swiglu)(runtime, v2.a8, v2.a_scale, pool, gate_offsets, up_offsets,
                     offsets, src, v2.active_experts, v2.active_count, moe_gate, rows, kExpertIntermediateSize, kHiddenSize);
                 const U jobs = rows * kExpertsPerToken;
                 const auto routed_a8 = subspan(v2.a8, 0, jobs * kExpertIntermediateSize);
@@ -1010,16 +994,13 @@ struct LlmEngine::Impl : LlmWorkspace {
                 const auto shared_scale = subspan(v2.a_scale, routed_scale.byte_size, rows * sizeof(float));
                 kernels::quantize_dual_rows_i8(runtime, gate, shared_a8, shared_scale, rows, width,
                     moe_gate, routed_a8, routed_scale, jobs, kExpertIntermediateSize);
-                (w2 ? kernels::w2a8_soa_moe_compact_batched_xmx
-                    : soa ? kernels::w4a8_soa_moe_compact_batched_xmx : kernels::w4a8_moe_compact_batched_xmx)(runtime, routed_a8, routed_scale, pool, down_offsets, offsets, src,
+                (soa ? kernels::w4a8_soa_moe_compact_batched_xmx : kernels::w4a8_moe_compact_batched_xmx)(runtime, routed_a8, routed_scale, pool, down_offsets, offsets, src,
                     v2.active_experts, v2.active_count, routed, rows, kHiddenSize, kExpertIntermediateSize, 1);
                 a8_gemm(runtime, shared_a8, shared_scale, w.dense.down, shared, rows, kHiddenSize, width);
             } else {
-                (w2 ? kernels::w2_soa_moe_compact_gateup_swiglu
-                    : soa ? kernels::w4_soa_moe_compact_gateup_swiglu : kernels::w4_moe_compact_gateup_swiglu)(runtime, n, pool, gate_offsets, up_offsets, offsets, src,
+                (soa ? kernels::w4_soa_moe_compact_gateup_swiglu : kernels::w4_moe_compact_gateup_swiglu)(runtime, n, pool, gate_offsets, up_offsets, offsets, src,
                     v2.active_experts, v2.active_count, moe_gate, rows, kExpertIntermediateSize, kHiddenSize);
-                (w2 ? kernels::w2_soa_moe_compact_batched_xmx
-                    : soa ? kernels::w4_soa_moe_compact_batched_xmx : kernels::w4_moe_compact_batched_xmx)(runtime, moe_gate, pool, down_offsets, offsets, src,
+                (soa ? kernels::w4_soa_moe_compact_batched_xmx : kernels::w4_moe_compact_batched_xmx)(runtime, moe_gate, pool, down_offsets, offsets, src,
                     v2.active_experts, v2.active_count, routed, rows, kHiddenSize, kExpertIntermediateSize, 1);
                 (soa ? kernels::w4_soa_batched_xmx : kernels::w4_batched_xmx)(runtime, gate, w.dense.down, shared, rows, kHiddenSize, width);
             }
@@ -1053,7 +1034,7 @@ struct LlmEngine::Impl : LlmWorkspace {
             }
         }
         const bool graph = use_command_buffer && !golden && !prefill && rows <= batch_slots &&
-            std::ranges::find(kGraphRows, rows) != kGraphRows.end() && runtime.supports_command_buffer();
+            runtime.supports_command_buffer();
         const auto runtime_backend = runtime.actual_backend();
         const bool end_to_end = graph && runtime_backend == BackendKind::LevelZero;
         const U block_count = graph ? rows : changed;

@@ -28,7 +28,6 @@ struct ModelMetadata {
     std::uint32_t format_version = kUocrVersion;
     std::uint32_t kv_slots = 16384;
     std::array<std::uint64_t, kDevicePoolCount> pool_capacities = kPoolCapacities;
-    V3Profile v3_profile = V3Profile::None;
 };
 
 class Model {
@@ -55,8 +54,6 @@ public:
     bool is_v2() const noexcept { return format_version() == kUocrV2Version; }
     bool is_v3() const noexcept { return format_version() == kUocrV3Version; }
     bool has_batched_kv() const noexcept { return format_version() >= kUocrV2Version; }
-    V3Profile v3_profile() const noexcept { return metadata().v3_profile; }
-    std::uint32_t moe_bits() const noexcept { return v3_profile() == V3Profile::Dg2W2Kv4 ? 2 : 4; }
     bool has_int4_kv() const noexcept { return is_v3(); }
     bool has_soa_weights() const noexcept { return is_v3(); }
     std::array<std::uint64_t, kDevicePoolCount> pool_capacities() const noexcept {

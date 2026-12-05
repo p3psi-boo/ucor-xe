@@ -26,8 +26,6 @@ constexpr std::size_t kWeakCandidates = 16;
 constexpr unsigned kTokenBits = 17;
 static_assert(LlmEngine::kVocabSize <= (1U << kTokenBits));
 
-enum DraftSource : std::uint8_t { shared_history = 1, local_history, structure_template };
-
 Key suffix_key(std::span<const Token> tokens) {
     Key key = 0;
     for (const auto token : tokens) {

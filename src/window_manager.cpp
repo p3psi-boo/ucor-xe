@@ -207,12 +207,12 @@ WindowConfig validate(WindowConfig config, const Model& model) {
 
 U WindowConfig::batch_pages_for(const Model& model) const {
     if (!model.has_batched_kv()) return 0;
-    const U capacity = model.is_v3() ? kV3BatchSlots : 16;
+    const U capacity = model.is_v3() ? kV3BatchSlots : kV2BatchSlots;
     if (batch_pages > capacity) {
         throw std::invalid_argument(model.is_v3() ? "--batch-pages must be 1..64 for a v3 model"
                                                   : "--batch-pages must be 1..16 for a v2 model");
     }
-    return batch_pages ? batch_pages : model.is_v3() ? kV3BatchSlots : 15U;
+    return batch_pages ? batch_pages : model.is_v3() ? capacity : capacity - 1;
 }
 
 namespace engine {
@@ -267,7 +267,8 @@ struct WindowManager::Impl {
         const auto retry_host = sizeof(std::uint16_t) * LlmEngine::kVocabSize + sizeof(I) * (kRetryTokens + 2 * 256) +
                                 3 * kRetryTokens * token_bytes;
         const auto prompt_host = (2 * sizeof(I) + 2 * sizeof(U)) * prompt_tokens;
-        return {config.batch_pages, false, 0,
+        return {config.enable_speculative ? std::min(config.batch_pages, llm.max_batch_slots() - 1) : config.batch_pages,
+                false, 0,
                 vision.transient_host_bytes(document_pages, golden) + retry_host,
                 page_host + prompt_host + sizeof(BatchPage) + sizeof(VisionOutput) + 2 * sizeof(CompletedPage)};
     }
@@ -395,7 +396,7 @@ struct WindowManager::Impl {
         std::optional<Drafter> drafter;
         if (config.enable_speculative) drafter.emplace(tokenizer).reset_document(llm.max_batch_slots());
 
-        U next_admit = 0, next_emit = 0, max_inflight = config.batch_pages;
+        U next_admit = 0, next_emit = 0, max_inflight = limits.max_segment_pages;
         std::list<BatchPage> inflight;
         std::bitset<kV3BatchSlots> vision_slots;
         std::map<U, CompletedPage> completed;
@@ -585,8 +586,12 @@ struct WindowManager::Impl {
         const U count = active.size();
         constexpr U max_suffix = Draft{}.ids.size() - 1;
         const U max_rows = llm.max_batch_slots();
-        const U spare = std::min(max_rows - count, count * max_suffix);
+        constexpr U tile_rows = 16;
+        const U free_in_tile = std::min(max_rows, (count + tile_rows - 1) / tile_rows * tile_rows) - count;
+        const bool can_expand = count >= tile_rows && count <= 2 * tile_rows;
+        const U spare = can_expand ? std::min(max_rows - count, 2 * tile_rows) : free_in_tile;
         if (spare) {
+            const U per_slot = count < tile_rows ? (spare + count - 1) / count : max_suffix;
             std::array<DraftProposal, kV3BatchSlots> proposals{};
             std::array<U, kV3BatchSlots> ranked{};
             const auto ranks = std::span{ranked}.first(count);
@@ -605,12 +610,15 @@ struct WindowManager::Impl {
                 return active[a]->tok_pos > active[b]->tok_pos;
             });
             std::array<Draft, kV3BatchSlots> suffixes{};
-            U rows_left = spare;
+            U allocated = 0, confident_rows = 0;
             for (U i : ranks) {
+                const bool confident = proposals[i].match_len >= 3 || proposals[i].source == DraftSource::structure_template;
+                const U limit = confident ? spare : free_in_tile;
+                if (allocated >= limit) continue;
                 const auto& slot = *active[i];
                 auto& suffix = suffixes[i];
                 suffix = proposals[i].draft;
-                suffix.count = std::min(suffix.count, rows_left);
+                suffix.count = std::min({suffix.count, limit - allocated, per_slot});
                 if (!suffix.count) continue;
                 const U base = additional_kv_blocks(slot.tok_pos + 1, slot.physical_blocks.size());
                 const auto extra = [&](U rows) {
@@ -618,10 +626,20 @@ struct WindowManager::Impl {
                 };
                 while (extra(suffix.count) > spare_blocks) --suffix.count;
                 spare_blocks -= extra(suffix.count);
-                rows_left -= suffix.count;
-                if (!rows_left) break;
+                allocated += suffix.count;
+                if (confident) confident_rows += suffix.count;
+                if (allocated == spare) break;
             }
-            if (rows_left < spare) {
+            if (allocated > free_in_tile && confident_rows < std::max(8U, count / 4)) {
+                allocated = free_in_tile;
+                U remaining = free_in_tile;
+                for (U i : ranks) {
+                    auto& length = suffixes[i].count;
+                    length = std::min(length, remaining);
+                    remaining -= length;
+                }
+            }
+            if (allocated) {
                 std::array<VerifyResult, kV3BatchSlots> results{};
                 llm.verify_after_next(active, std::span{suffixes}.first(count), std::span{results}.first(count), stop);
                 for (U i = 0; i < count; ++i) {

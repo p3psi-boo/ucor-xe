@@ -454,14 +454,6 @@ void quantize_dual_rows_i8(Runtime& runtime, DeviceSpan x_a, DeviceSpan a8_a, De
 }
 
 
-Event clip_flash_attn_q8(Runtime& runtime, DeviceSpan q, DeviceSpan k, DeviceSpan v, DeviceSpan o,
-                      std::uint32_t b, std::uint32_t s, std::span<const Event> wait, bool need_event) {
-    constexpr auto id = KernelId::clip_flash_attn_q8;
-    constexpr auto name = kKernelNames[static_cast<std::size_t>(id)];
-    return launch<32>(runtime, id, product(name, {b, 16, ceil_div(s, 32)}),
-                      wait, need_event, q, k, v, o, b, s);
-}
-
 void copy_splice_int4_kv(Runtime& runtime, DeviceSpan k4_layer, DeviceSpan v4_layer,
                          DeviceSpan kscale_layer, DeviceSpan vscale_layer, DeviceSpan index_k_layer,
                          DeviceSpan src_table, DeviceSpan dst_table, std::uint32_t src_slot,
@@ -512,20 +504,6 @@ void page2d_rope_write_kv_int4(Runtime& runtime, DeviceSpan q_in, DeviceSpan k_i
                vscale_layer, index_k_layer, block_table, rows_meta, rows);
 }
 
-Event sam_global_flash_attn_q8(Runtime& runtime, DeviceSpan q, DeviceSpan k, DeviceSpan v,
-                            DeviceSpan rh, DeviceSpan rw, DeviceSpan o,
-                            std::uint32_t b, std::uint32_t h, std::uint32_t wd,
-                            std::span<const Event> wait, bool need_event) {
-    constexpr auto id = KernelId::sam_global_flash_attn_q8;
-    constexpr auto name = kKernelNames[static_cast<std::size_t>(id)];
-    const auto cells = std::uint64_t{h} * wd;
-    if (cells > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument(std::string{name} + ": H * Wd exceeds uint");
-    }
-    return launch<32>(runtime, id, product(name, {b, 12, ceil_div(cells, 32)}),
-                      wait, need_event, q, k, v, rh, rw, o, b, h, wd);
-}
-
 void sr_swa_int4_batched_decode(Runtime& runtime, DeviceSpan q, DeviceSpan k4_layer,
                                 DeviceSpan v4_layer, DeviceSpan kscale_layer, DeviceSpan vscale_layer,
                                 DeviceSpan block_table, DeviceSpan routed_ids, DeviceSpan routed_bias,
@@ -547,64 +525,6 @@ void sr_swa_int4_splitk(Runtime& runtime, DeviceSpan q, DeviceSpan k4_layer, Dev
     launch<64>(runtime, KernelId::SrSwaInt4SplitK, std::uint64_t{rows} * 10 * splits,
                {}, false, q, k4_layer, v4_layer, kscale_layer, vscale_layer, block_table, routed_ids,
                routed_bias, rows_meta, scratch, rows, splits);
-}
-
-void vision_resize_x_rgb8(Runtime& runtime, DeviceSpan src, DeviceSpan tap_first, DeviceSpan tap_offsets,
-                          DeviceSpan tap_weights, DeviceSpan dst, std::uint32_t src_stride,
-                          std::uint32_t height, std::uint32_t dst_width) {
-    launch<64>(runtime, KernelId::vision_resize_x_rgb8, ceil_div(std::uint64_t{height} * dst_width, 64),
-               {}, false, src, tap_first, tap_offsets, tap_weights, dst, src_stride, height, dst_width);
-}
-
-void vision_resize_y_letterbox_norm(Runtime& runtime, DeviceSpan src, DeviceSpan tap_first,
-                                    DeviceSpan tap_offsets, DeviceSpan tap_weights, DeviceSpan lut,
-                                    DeviceSpan rgb8_out, DeviceSpan fp16_out, std::uint32_t src_width,
-                                    std::uint32_t dst_height, std::uint32_t canvas_size,
-                                    std::uint32_t left, std::uint32_t top, bool write_rgb8) {
-    launch<64>(runtime, KernelId::vision_resize_y_letterbox_norm, ceil_div(std::uint64_t{canvas_size} * canvas_size, 64),
-               {}, false, src, tap_first, tap_offsets, tap_weights, lut, rgb8_out, fp16_out, src_width,
-               dst_height, canvas_size, left, top, static_cast<std::uint32_t>(write_rgb8));
-}
-
-void w2_soa_moe_compact_batched_xmx(Runtime& runtime, DeviceSpan x, DeviceSpan pool_base,
-                                DeviceSpan weight_offsets, DeviceSpan bucket_offsets, DeviceSpan bucket_src,
-                                DeviceSpan active_experts, DeviceSpan active_count, DeviceSpan y,
-                                std::uint32_t rows, std::uint32_t n, std::uint32_t k, std::uint32_t gathered) {
-    launch<32>(runtime, KernelId::W2SoaMoeCompactBatchedXmx,
-               std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
-               x, pool_base, weight_offsets, bucket_offsets, bucket_src, active_experts,
-               active_count, y, rows, n, k, gathered);
-}
-
-void w2_soa_moe_compact_gateup_swiglu(Runtime& runtime, DeviceSpan x, DeviceSpan pool_base,
-                                 DeviceSpan gate_offsets, DeviceSpan up_offsets, DeviceSpan bucket_offsets,
-                                 DeviceSpan bucket_src, DeviceSpan active_experts, DeviceSpan active_count,
-                                 DeviceSpan y, std::uint32_t rows, std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W2SoaMoeCompactGateupSwiglu,
-               std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
-               x, pool_base, gate_offsets, up_offsets, bucket_offsets, bucket_src, active_experts,
-               active_count, y, rows, n, k);
-}
-
-void w2a8_soa_moe_compact_batched_xmx(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan pool_base,
-                                  DeviceSpan weight_offsets, DeviceSpan bucket_offsets, DeviceSpan bucket_src,
-                                  DeviceSpan active_experts, DeviceSpan active_count, DeviceSpan y,
-                                  std::uint32_t rows, std::uint32_t n, std::uint32_t k, std::uint32_t gathered) {
-    launch<32>(runtime, KernelId::W2A8SoaMoeCompactBatchedXmx,
-               std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
-               a8, a_scale, pool_base, weight_offsets, bucket_offsets, bucket_src,
-               active_experts, active_count, y, rows, n, k, gathered);
-}
-
-void w2a8_soa_moe_compact_gateup_swiglu(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale,
-                                   DeviceSpan pool_base, DeviceSpan gate_offsets, DeviceSpan up_offsets,
-                                   DeviceSpan bucket_offsets, DeviceSpan bucket_src, DeviceSpan active_experts,
-                                   DeviceSpan active_count, DeviceSpan y, std::uint32_t rows,
-                                   std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W2A8SoaMoeCompactGateupSwiglu,
-               std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
-               a8, a_scale, pool_base, gate_offsets, up_offsets, bucket_offsets, bucket_src,
-               active_experts, active_count, y, rows, n, k);
 }
 
 void w4_soa_batched_lm_head_argmax(Runtime& runtime, DeviceSpan x, DeviceSpan w, DeviceSpan out_ids,
@@ -642,20 +562,6 @@ void w4_soa_fused_qkv_dash_batched(Runtime& runtime, DeviceSpan x, DeviceSpan wq
                {}, false, x, wq, wk, wv, wdq, wdk, q, k_out, v, index_q_f32, index_k_f16, rows, k);
 }
 
-Event w4_soa_gemm_bias_f16(Runtime& runtime, DeviceSpan a, DeviceSpan w, DeviceSpan bias, DeviceSpan y,
-                        std::uint32_t m, std::uint32_t n, std::uint32_t k,
-                        std::span<const Event> wait, bool need_event) {
-    return launch<64>(runtime, KernelId::w4_soa_gemm_bias_f16, ceil_div(m, 16) * ceil_div(n, 32),
-                      wait, need_event, a, w, bias, y, m, n, k);
-}
-
-Event w4_soa_gemm_f16(Runtime& runtime, DeviceSpan a, DeviceSpan w, DeviceSpan y,
-                        std::uint32_t m, std::uint32_t n, std::uint32_t k,
-                        std::span<const Event> wait, bool need_event) {
-    return launch<64>(runtime, KernelId::w4_soa_gemm_f16, ceil_div(m, 16) * ceil_div(n, 32),
-                      wait, need_event, a, w, y, m, n, k);
-}
-
 void w4_soa_moe_compact_batched_xmx(Runtime& runtime, DeviceSpan x, DeviceSpan pool_base,
                                 DeviceSpan weight_offsets, DeviceSpan bucket_offsets, DeviceSpan bucket_src,
                                 DeviceSpan active_experts, DeviceSpan active_count, DeviceSpan y,
@@ -674,26 +580,6 @@ void w4_soa_moe_compact_gateup_swiglu(Runtime& runtime, DeviceSpan x, DeviceSpan
                std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
                x, pool_base, gate_offsets, up_offsets, bucket_offsets, bucket_src, active_experts,
                active_count, y, rows, n, k);
-}
-
-void w4a8_batched_xmx_add_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan w,
-                          DeviceSpan y_inout, std::uint32_t rows, std::uint32_t n,
-                          std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8BatchedXmxAddWide, ceil_div(rows, 8) * ceil_div(n, 32),
-               {}, false, a8, a_scale, w, y_inout, rows, n, k);
-}
-
-void w4a8_batched_xmx_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan w, DeviceSpan y,
-                      std::uint32_t rows, std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8BatchedXmxWide, ceil_div(rows, 8) * ceil_div(n, 32),
-               {}, false, a8, a_scale, w, y, rows, n, k);
-}
-
-void w4a8_fused_gateup_swiglu_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan wg,
-                                      DeviceSpan wu, DeviceSpan y, std::uint32_t rows,
-                                      std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8FusedGateupSwigluWide, ceil_div(rows, 8) * ceil_div(n, 32),
-               {}, false, a8, a_scale, wg, wu, y, rows, n, k);
 }
 
 void w4a8_soa_batched_lm_head_argmax(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan w,
@@ -718,30 +604,10 @@ void w4a8_soa_batched_xmx_add(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scal
                {}, false, a8, a_scale, w, y_inout, rows, n, k);
 }
 
-void w4a8_soa_batched_xmx_add_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan w,
-                          DeviceSpan y_inout, std::uint32_t rows, std::uint32_t n,
-                          std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8SoaBatchedXmxAddWide, ceil_div(rows, 8) * ceil_div(n, 32),
-               {}, false, a8, a_scale, w, y_inout, rows, n, k);
-}
-
-void w4a8_soa_batched_xmx_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan w, DeviceSpan y,
-                      std::uint32_t rows, std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8SoaBatchedXmxWide, ceil_div(rows, 8) * ceil_div(n, 32),
-               {}, false, a8, a_scale, w, y, rows, n, k);
-}
-
 void w4a8_soa_fused_gateup_swiglu_batched(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan wg,
                                       DeviceSpan wu, DeviceSpan y, std::uint32_t rows,
                                       std::uint32_t n, std::uint32_t k) {
     launch<32>(runtime, KernelId::W4A8SoaFusedGateupSwigluBatched, ceil_div(rows, 16) * ceil_div(n, 8),
-               {}, false, a8, a_scale, wg, wu, y, rows, n, k);
-}
-
-void w4a8_soa_fused_gateup_swiglu_wide(Runtime& runtime, DeviceSpan a8, DeviceSpan a_scale, DeviceSpan wg,
-                                      DeviceSpan wu, DeviceSpan y, std::uint32_t rows,
-                                      std::uint32_t n, std::uint32_t k) {
-    launch<32>(runtime, KernelId::W4A8SoaFusedGateupSwigluWide, ceil_div(rows, 8) * ceil_div(n, 32),
                {}, false, a8, a_scale, wg, wu, y, rows, n, k);
 }
 
@@ -774,6 +640,23 @@ void w4a8_soa_moe_compact_gateup_swiglu(Runtime& runtime, DeviceSpan a8, DeviceS
                std::min<std::uint32_t>(64u, 6u * rows) * ceil_div(n, 8), {}, false,
                a8, a_scale, pool_base, gate_offsets, up_offsets, bucket_offsets, bucket_src,
                active_experts, active_count, y, rows, n, k);
+}
+
+void vision_resize_x_rgb8(Runtime& runtime, DeviceSpan src, DeviceSpan tap_first, DeviceSpan tap_offsets,
+                          DeviceSpan tap_weights, DeviceSpan dst, std::uint32_t src_stride,
+                          std::uint32_t height, std::uint32_t dst_width) {
+    launch<64>(runtime, KernelId::vision_resize_x_rgb8, ceil_div(std::uint64_t{height} * dst_width, 64),
+               {}, false, src, tap_first, tap_offsets, tap_weights, dst, src_stride, height, dst_width);
+}
+
+void vision_resize_y_letterbox_norm(Runtime& runtime, DeviceSpan src, DeviceSpan tap_first,
+                                    DeviceSpan tap_offsets, DeviceSpan tap_weights, DeviceSpan lut,
+                                    DeviceSpan rgb8_out, DeviceSpan fp16_out, std::uint32_t src_width,
+                                    std::uint32_t dst_height, std::uint32_t canvas_size,
+                                    std::uint32_t left, std::uint32_t top, bool write_rgb8) {
+    launch<64>(runtime, KernelId::vision_resize_y_letterbox_norm, ceil_div(std::uint64_t{canvas_size} * canvas_size, 64),
+               {}, false, src, tap_first, tap_offsets, tap_weights, lut, rgb8_out, fp16_out, src_width,
+               dst_height, canvas_size, left, top, static_cast<std::uint32_t>(write_rgb8));
 }
 
 }

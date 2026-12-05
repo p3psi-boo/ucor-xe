@@ -2,6 +2,27 @@
 
 #define VISION_SIMD8 __attribute__((intel_reqd_sub_group_size(8))) __attribute__((reqd_work_group_size(64, 1, 1)))
 
+VISION_SIMD8 __kernel void gelu_f16(__global const uchar *X_base, ulong X_off,
+                                   __global uchar *Y_base, ulong Y_off, uint count)
+{
+    size_t i = get_global_id(0);
+    if (i < count) {
+        float x = (float)((__global const half *)(X_base + X_off))[i];
+        ((__global half *)(Y_base + Y_off))[i] =
+            convert_half_rte(0.5f * x * (1.0f + erf(x * 0.7071067811865475f)));
+    }
+}
+
+VISION_SIMD8 __kernel void quickgelu_f16(__global const uchar *X_base, ulong X_off,
+                                        __global uchar *Y_base, ulong Y_off, uint count)
+{
+    size_t i = get_global_id(0);
+    if (i < count) {
+        float x = (float)((__global const half *)(X_base + X_off))[i];
+        ((__global half *)(Y_base + Y_off))[i] = convert_half_rte(x / (1.0f + exp(-1.702f * x)));
+    }
+}
+
 static inline uint vision_step(ulong offsets, uint width)
 {
     return ((offsets & 7) || (width & 3)) ? 1 : 4;
@@ -13,46 +34,6 @@ static inline void vision_copy(__global half *dst, __global const half *src, uin
         vstore4(vload4(0, src), 0, dst);
     else
         *dst = *src;
-}
-
-VISION_SIMD8 __kernel void gelu_f16(__global const uchar *X_base, ulong X_off,
-                                   __global uchar *Y_base, ulong Y_off, uint count)
-{
-    uint step = vision_step(X_off | Y_off, 4);
-    size_t i = get_global_id(0) * step;
-    if (i >= count)
-        return;
-    __global const half *src = (__global const half *)(X_base + X_off) + i;
-    __global half *dst = (__global half *)(Y_base + Y_off) + i;
-    if (step == 4 && count - i >= 4) {
-        float4 x = convert_float4(vload4(0, src));
-        vstore4(convert_half4_rte(0.5f * x * (1.0f + erf(x * 0.7071067811865475f))), 0, dst);
-    } else {
-        for (uint j = 0; j < step && j < count - i; ++j) {
-            float x = (float)src[j];
-            dst[j] = convert_half_rte(0.5f * x * (1.0f + erf(x * 0.7071067811865475f)));
-        }
-    }
-}
-
-VISION_SIMD8 __kernel void quickgelu_f16(__global const uchar *X_base, ulong X_off,
-                                        __global uchar *Y_base, ulong Y_off, uint count)
-{
-    uint step = vision_step(X_off | Y_off, 4);
-    size_t i = get_global_id(0) * step;
-    if (i >= count)
-        return;
-    __global const half *src = (__global const half *)(X_base + X_off) + i;
-    __global half *dst = (__global half *)(Y_base + Y_off) + i;
-    if (step == 4 && count - i >= 4) {
-        float4 x = convert_float4(vload4(0, src));
-        vstore4(convert_half4_rte(x / (1.0f + exp(-1.702f * x))), 0, dst);
-    } else {
-        for (uint j = 0; j < step && j < count - i; ++j) {
-            float x = (float)src[j];
-            dst[j] = convert_half_rte(x / (1.0f + exp(-1.702f * x)));
-        }
-    }
 }
 
 VISION_SIMD8 __kernel void vision_pack_qkv(__global const uchar *X_base, ulong X_off,

@@ -98,11 +98,9 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
 
     const bool v2 = is_v2_header(header);
     const bool v3 = is_v3_header(header);
-    const auto profile = v3_profile(header);
-    const bool w2 = profile == V3Profile::Dg2W2Kv4;
     const auto dtype = v3 ? DType::W4G64_SOA_DG2
         : !v2 && std::ranges::equal(header.pool_bytes, kFp16HeadPoolBytes) ? DType::IEEE_F16 : DType::W4G64_DG2;
-    const auto manifest = v3 ? (w2 ? kV3W2ManifestSha256 : kV3W4ManifestSha256)
+    const auto manifest = v3 ? kV3ManifestSha256
         : v2 ? kV2ManifestSha256
         : (dtype == DType::IEEE_F16 ? kFp16HeadManifestSha256 : kW4HeadManifestSha256);
     if (json.at("lm_head_dtype") != (v3 ? "w4g64_soa" : dtype == DType::IEEE_F16 ? "fp16" : "w4g64") ||
@@ -124,10 +122,9 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
     metadata.lm_head_dtype = dtype;
     metadata.offset_manifest_sha256 = manifest;
     metadata.format_version = header.version;
-    metadata.v3_profile = profile;
     if (v2 || v3) {
         metadata.kv_slots = v3 ? kV3KvSlots : kV2KvSlots;
-        metadata.pool_capacities = v3 ? (w2 ? kV3W2PoolCapacities : kV3W4PoolCapacities) : kV2PoolCapacities;
+        metadata.pool_capacities = v3 ? kV3PoolCapacities : kV2PoolCapacities;
         const auto& version = json.at("format_version");
         const auto& kv_slots = json.at("kv_slots");
         const auto& capacities = json.at("pool_capacity_mib");
@@ -136,8 +133,9 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
             !capacities.is_array() || capacities.size() != kDevicePoolCount) {
             throw std::runtime_error("Invalid .uocr batched KV metadata");
         }
+        const auto& file_capacities = v3 ? kV3FilePoolCapacities : kV2PoolCapacities;
         for (std::size_t i = 0; i < kDevicePoolCount; ++i) {
-            if (!capacities[i].is_number_unsigned() || capacities[i] != (metadata.pool_capacities[i] >> 20)) {
+            if (!capacities[i].is_number_unsigned() || capacities[i] != (file_capacities[i] >> 20)) {
                 throw std::runtime_error("Invalid .uocr pool capacity metadata");
             }
         }
@@ -146,8 +144,8 @@ ModelMetadata parse_metadata(const UocrHeader& header, std::span<const std::byte
         const auto& moe_bits = json.at("moe_bits");
         const auto& kv_bits = json.at("kv_bits");
         const auto& pool_bytes = json.at("pool_bytes");
-        if (json.at("v3_profile") != (w2 ? "dg2-w2-kv4" : "dg2-w4-kv4") ||
-            !moe_bits.is_number_unsigned() || moe_bits != (w2 ? 2 : 4) ||
+        if (json.at("v3_profile") != "dg2-w4-kv4" ||
+            !moe_bits.is_number_unsigned() || moe_bits != 4 ||
             !kv_bits.is_number_unsigned() || kv_bits != 4 ||
             !pool_bytes.is_array() || pool_bytes.size() != kDevicePoolCount) {
             throw std::runtime_error("Invalid .uocr v3 profile metadata");
@@ -194,7 +192,7 @@ bool valid_model_tensor(const UocrTensorEntry& entry, std::string_view name, con
     if (name == "model.vision_model.embeddings.position_ids") {
         return dtype == DType::I64 && entry.rank == 2 && entry.shape[0] == 1 && entry.shape[1] == 257;
     }
-    if (metadata.format_version == kUocrV2Version) {
+    if (metadata.format_version >= kUocrV2Version) {
         if (name == "model.embed_tokens.weight") {
             return entry.pool == static_cast<std::uint8_t>(PoolId::HOST) && dtype == DType::IEEE_F16 &&
                 entry.rank == 2 && entry.shape[0] == 129280 && entry.shape[1] == 1280 && entry.bytes == kV2HostBytes;
@@ -213,7 +211,7 @@ bool valid_model_tensor(const UocrTensorEntry& entry, std::string_view name, con
                 layer_tensor == "self_attn.v_proj.weight" || layer_tensor == "self_attn.o_proj.weight" ||
                 layer_tensor.starts_with("mlp.shared_experts.") || layer_tensor.starts_with("mlp.experts.") ||
                 name.starts_with("model.layers.0.mlp.")) {
-                return dtype == DType::W4G64_DG2;
+                return dtype == (metadata.format_version == kUocrV3Version ? DType::W4G64_SOA_DG2 : DType::W4G64_DG2);
             }
         }
         return dtype == DType::IEEE_F16;
@@ -285,7 +283,7 @@ Model Model::load(Runtime& runtime, const std::filesystem::path& path) {
         const auto& entry = impl.entries[i];
         const auto name = tensor_name(entry);
         if (!valid_tensor_entry(entry, header) || name <= previous ||
-            (!model.is_v3() && !valid_model_tensor(entry, name, impl.metadata))) {
+            !valid_model_tensor(entry, name, impl.metadata)) {
             throw std::runtime_error("Invalid or unsorted .uocr tensor entry #" + std::to_string(i));
         }
         auto& end = ends[entry.pool];

@@ -280,7 +280,7 @@ std::variant<SegmentPlan, ResourceFailure> plan_segment(const SystemResources& s
                 left -= bytes;
                 return true;
             };
-            if (fits(2 * raster * limits.raster_page_bytes) && fits(limits.carry_bytes) && fits(2 * kPageRgbBytes) &&
+            if (fits(2 * raster * kPageRgbBytes) && fits(limits.carry_bytes) && fits(2 * kPageRgbBytes) &&
                 fits(limits.fixed_host_bytes) && limits.host_bytes_per_page <= left / pages)
                 return SegmentPlan{pages, raster, static_cast<std::size_t>(store)};
         }

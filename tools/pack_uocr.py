@@ -34,25 +34,14 @@ LAYOUTS = {
 HOST_BYTES = 330956800
 V2_LAYOUT = ("c7611c3cda036b14524ad0d607f9d9076f551b0cfd124f33e1b24a4da9f04b3a",
              (802750464, 584908800, 701890560, 193613824, HOST_BYTES))
-V3_LAYOUTS = {
-    4: ("dg2-w4-kv4", "c621dcc9faa5c22aadda2fba1f16f8a113fc0b6a6c56d8a6b9816c44252681d2",
-        (230604800, 584908800, 701890560, 193613824, HOST_BYTES), (408, 1056, 1168, 512)),
-    2: ("dg2-w2-kv4", "5d4c62a1a79bf1a33833dcf986703181c2aa41557ef9c1d3014ef853268c5a26",
-        (230604800, 309657600, 371589120, 193613824, HOST_BYTES), (408, 792, 852, 512)),
-}
+V3_LAYOUT = ("67a6cc8872330d9607112044b07c9ed932476039742b6702b0540a6911e92d68", V2_LAYOUT[1])
+V3_FILE_POOL_CAPACITY_MIB = (960, 1056, 1168, 512)
+V3_POOL_CAPACITY_MIB = (960, 1104, 1216, 512)
 HEADER = struct.Struct("<8s4I13Q")
 ENTRY = struct.Struct("<72s4B5I4Q")
-F16, I64, W4G64_DG2, W4G64_SOA_DG2, W2G64_SOA_DG2 = 1, 2, 3, 4, 5
-SOA_BITS = {W4G64_SOA_DG2: 4, W2G64_SOA_DG2: 2}
+F16, I64, W4G64_DG2, W4G64_SOA_DG2 = 1, 2, 3, 4
 I64_NAME = "model.vision_model.embeddings.position_ids"
 ATTENTION_PROJECTIONS = tuple(f"self_attn.{p}_proj.weight" for p in "qkvo")
-V3_VISION_WEIGHTS = {"model.projector.layers.weight"} | {
-    f"model.sam_model.blocks.{i}.{suffix}" for i in range(12)
-    for suffix in ("attn.qkv.weight", "attn.proj.weight", "mlp.lin1.weight", "mlp.lin2.weight")
-} | {
-    f"model.vision_model.transformer.layers.{i}.{suffix}" for i in range(24)
-    for suffix in ("self_attn.qkv_proj.weight", "self_attn.out_proj.weight", "mlp.fc1.weight", "mlp.fc2.weight")
-}
 POOL_CAPACITY_MIB = (1280, 1600, 896, 1224)
 GRID_CANDIDATES = sorted(
     {(i, j) for n in range(2, 17) for i in range(1, n + 1) for j in range(1, n + 1) if 2 <= i * j <= 16},
@@ -212,7 +201,7 @@ class TensorEntry:
         rank = len(self.shape)
         return ENTRY.pack(
             self.name.encode("ascii"), rank, self.dtype, self.pool,
-            2 if self.dtype in SOA_BITS else int(self.dtype == W4G64_DG2),
+            2 if self.dtype == W4G64_SOA_DG2 else int(self.dtype == W4G64_DG2),
             *self.shape, *([1] * (4 - rank)), 0, self.offset, self.size, 0, 0,
         )
 
@@ -225,7 +214,7 @@ def source_size(name, shape):
     return math.prod(shape) * (8 if name == I64_NAME else 2)
 
 
-def plan_layout(index, lm_head_dtype, format_version=1, moe_bits=4):
+def plan_layout(index, lm_head_dtype, format_version=1):
     weight_map = index.get("weight_map")
     metadata = index.get("metadata")
     if not isinstance(weight_map, dict) or not isinstance(metadata, dict) or metadata.get("total_size") != SOURCE_BYTES:
@@ -264,12 +253,11 @@ def plan_layout(index, lm_head_dtype, format_version=1, moe_bits=4):
         if (experts or (name == "lm_head.weight" and (batched or lm_head_dtype == "w4g64"))
                 or (batched and (layer_tensor in ATTENTION_PROJECTIONS
                                  or layer_tensor.startswith("mlp.shared_experts.")
-                                 or name.startswith("model.layers.0.mlp.")))
-                or (v3 and name in V3_VISION_WEIGHTS)):
+                                 or name.startswith("model.layers.0.mlp.")))):
             tiles = (align(shape[0], 8) // 8) * (align(shape[1], 64) // 64)
             if v3:
-                dtype = W2G64_SOA_DG2 if experts and moe_bits == 2 else W4G64_SOA_DG2
-                size = align(16 * tiles, 256) + tiles * 64 * SOA_BITS[dtype]
+                dtype = W4G64_SOA_DG2
+                size = align(16 * tiles, 256) + tiles * 256
             else:
                 dtype = W4G64_DG2
                 size = tiles * 272
@@ -283,7 +271,7 @@ def plan_layout(index, lm_head_dtype, format_version=1, moe_bits=4):
     segment_bytes = tuple(align(end, 4096) for end in ends)
     counts = Counter(entry.pool for entry in entries.values())
     checksum = digest.hexdigest()
-    expected_layout = (V3_LAYOUTS[moe_bits][1:3] if v3
+    expected_layout = (V3_LAYOUT if v3
                        else V2_LAYOUT if batched else LAYOUTS[lm_head_dtype])
     if ((checksum, segment_bytes) != expected_layout
             or tuple(counts[p] for p in range(len(ends))) != expected_counts):
@@ -344,7 +332,7 @@ def dg2_groups(weights):
     return weights.reshape(padded_n // 8, 8, padded_k // 64, 64).transpose(0, 2, 1, 3)
 
 
-def pack_w4g64_dg2(weights):
+def w4_dg2_planes(weights):
     import numpy as np
 
     groups = dg2_groups(weights)
@@ -358,65 +346,46 @@ def pack_w4g64_dg2(weights):
     scales[zero & np.any(groups != 0, axis=-1)] = np.nextafter(np.float16(0), np.float16(1))
     step = np.where(scales == 0, np.float32(1), scales.astype(np.float32))[..., None]
     quant = (np.rint(groups / step).clip(-8, 7).astype(np.int8) & 15).view(np.uint8)
-    tile = np.empty((*scales.shape[:2], 272), dtype=np.uint8)
-    tile[..., :16] = np.ascontiguousarray(scales).view(np.uint8).reshape(*scales.shape[:2], 16)
-    payload = quant[..., ::2] | (quant[..., 1::2] << 4)
-    tile[..., 16:] = payload.swapaxes(-1, -2).reshape(*scales.shape[:2], 256)
-    return tile
+    payload = (quant[..., ::2] | (quant[..., 1::2] << 4)).swapaxes(-1, -2)
+    return scales, payload
 
 
-def w_soa_dg2_planes(weights, bits):
+def pack_w4g64_dg2(weights):
     import numpy as np
 
-    groups = dg2_groups(weights)
-    lo = -(1 << (bits - 1))
-    hi = -lo - 1
-    with np.errstate(over="ignore"):
-        scales = np.maximum(0, np.maximum(groups.max(axis=-1).astype(np.float64) / hi,
-                                          groups.min(axis=-1).astype(np.float64) / lo)).astype("<f2")
-    if not np.isfinite(scales).all():
-        raise ValueError("SoA group scale is nonfinite or overflows FP16")
-    zero = scales == 0
-    scales[zero] = 0
-    scales[zero & np.any(groups != 0, axis=-1)] = np.nextafter(np.float16(0), np.float16(1))
-    step = np.where(scales == 0, np.float32(1), scales.astype(np.float32))[..., None]
-    quant = (np.rint(groups / step).clip(lo, hi).astype(np.int8) & ((1 << bits) - 1)).view(np.uint8)
-    per_byte = 8 // bits
-    payload = quant[..., ::per_byte].copy()
-    for field in range(1, per_byte):
-        payload |= quant[..., field::per_byte] << (bits * field)
-    return scales.tobytes(), payload.swapaxes(-1, -2).tobytes()
-
-
-def pack_w_soa_dg2(weights, bits):
-    if bits not in (2, 4):
-        raise ValueError("SoA weights require 2 or 4 bits")
-    scales, payload = w_soa_dg2_planes(weights, bits)
-    return scales + bytes(-len(scales) % 256) + payload
+    scales, payload = w4_dg2_planes(weights)
+    tile = np.empty((*scales.shape[:2], 272), dtype=np.uint8)
+    tile[..., :16] = np.ascontiguousarray(scales).view(np.uint8).reshape(*scales.shape[:2], 16)
+    tile[..., 16:] = payload.reshape(*scales.shape[:2], 256)
+    return tile
 
 
 def write_soa_tensor(source, output, digest, entry):
     import numpy as np
 
     n, k = entry.shape
-    bits = SOA_BITS[entry.dtype]
     row_chunk = max(8, ((4 << 20) // (2 * k)) // 8 * 8)
 
     def chunks():
         for row in range(0, n, row_chunk):
             raw = read_exact(source, min(row_chunk, n - row) * k * 2)
             digest.update(raw)
-            yield (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view(np.float32).reshape(-1, k)
+            weights = (np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16).view(np.float32).reshape(-1, k)
+            if not np.isfinite(weights).all():
+                raise ValueError(f"{entry.name}: nonfinite weight")
+            yield w4_dg2_planes(weights)
 
     start = output.tell()
     if n <= row_chunk:
-        output.write(pack_w_soa_dg2(next(chunks()), bits))
+        scales, payload = next(chunks())
+        output.write(scales.tobytes())
+        output.write(bytes(-scales.nbytes % 256))
+        output.write(payload.tobytes())
     else:
         with tempfile.TemporaryFile() as payload:
-            for weights in chunks():
-                scales, data = w_soa_dg2_planes(weights, bits)
-                output.write(scales)
-                payload.write(data)
+            for scales, data in chunks():
+                output.write(scales.tobytes())
+                payload.write(data.tobytes())
             output.write(bytes((start - output.tell()) % 256))
             payload.seek(0)
             shutil.copyfileobj(payload, output, length=4 << 20)
@@ -428,7 +397,7 @@ def write_soa_tensor(source, output, digest, entry):
 def write_tensor(source, output, digest, entry, source_bytes):
     import numpy as np
 
-    if entry is not None and entry.dtype in SOA_BITS:
+    if entry is not None and entry.dtype == W4G64_SOA_DG2:
         write_soa_tensor(source, output, digest, entry)
         return
     if entry is not None and entry.dtype == W4G64_DG2:
@@ -499,16 +468,15 @@ def pack(args):
     v2 = args.format == "v2"
     v3 = args.format == "v3"
     format_version = int(args.format[1:])
-    moe_bits = args.moe_bits or 4
     lm_head_dtype = args.lm_head_dtype or ("w4g64_soa" if v3 else "w4g64" if v2 else "fp16")
     index = load_json(args.model_dir / INDEX, args.allow_unverified_revision)
     if not args.dry_run_layout or (args.model_dir / "config.json").is_file():
         config = load_json(args.model_dir / "config.json", args.allow_unverified_revision)
         validate_config(config)
-    entries, segment_bytes, checksum = plan_layout(index, lm_head_dtype, format_version, moe_bits)
+    entries, segment_bytes, checksum = plan_layout(index, lm_head_dtype, format_version)
     pool_bytes = segment_bytes[:4]
     kv_slots = 65536 if v3 else 32768 if v2 else 16384
-    capacities = V3_LAYOUTS[moe_bits][3] if v3 else (960, 1052, 1164, 724) if v2 else POOL_CAPACITY_MIB
+    capacities = V3_FILE_POOL_CAPACITY_MIB if v3 else (960, 1052, 1164, 724) if v2 else POOL_CAPACITY_MIB
     report = {
         "lm_head_dtype": lm_head_dtype, "tensor_count": len(entries),
         "pool_bytes": pool_bytes, "offset_manifest_sha256": checksum,
@@ -516,7 +484,7 @@ def pack(args):
     if v2 or v3:
         report.update(format_version=format_version, host_bytes=segment_bytes[4], kv_slots=kv_slots)
     if v3:
-        report.update(v3_profile=V3_LAYOUTS[moe_bits][0], moe_bits=moe_bits, kv_bits=4, pool_capacity_mib=capacities)
+        report.update(v3_profile="dg2-w4-kv4", moe_bits=4, kv_bits=4, pool_capacity_mib=capacities)
     if not args.dry_run_layout:
         output = args.output.resolve()
         if output.parent == args.model_dir.resolve() and output.name in JSON_BLOBS.keys() | SHARD_SHA256.keys():
@@ -548,6 +516,8 @@ def pack(args):
         write_package(output, args.model_dir, index["weight_map"], entries, segment_bytes,
                       json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"),
                       args.allow_unverified_revision, format_version)
+    if v3:
+        report["runtime_pool_capacity_mib"] = V3_POOL_CAPACITY_MIB
     print(json.dumps(report, separators=(",", ":")))
 
 
@@ -557,7 +527,6 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--format", choices=("v1", "v2", "v3"), default="v1")
     parser.add_argument("--lm-head-dtype", choices=(*LAYOUTS, "w4g64_soa"))
-    parser.add_argument("--moe-bits", type=int, choices=(4, 2), help="v3 expert precision (default: 4)")
     parser.add_argument("--allow-unverified-revision", action="store_true",
                         help="allow content hashes to differ; tensor schema and layout are still strict")
     parser.add_argument("--dry-run-layout", action="store_true", help="verify layout using only the index")
@@ -570,8 +539,6 @@ def main():
         parser.error("--format v3 requires --lm-head-dtype w4g64_soa")
     if args.format != "v3" and args.lm_head_dtype == "w4g64_soa":
         parser.error("--lm-head-dtype w4g64_soa requires --format v3")
-    if args.format != "v3" and args.moe_bits is not None:
-        parser.error("--moe-bits requires --format v3")
     try:
         pack(args)
     except (OSError, ValueError, ImportError) as error:

@@ -223,8 +223,7 @@ struct RasterDocument {
         return doc;
     }
 
-    auto render_pixmap(Lease& reader, std::uint32_t index, std::stop_token stop,
-                       std::uint32_t max_side = kRasterSide) const try {
+    auto render_pixmap(Lease& reader, std::uint32_t index, std::stop_token stop) const try {
         if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
         auto* ctx = reader.context();
         auto* document = reader.document(ErrorCode::input_conversion_failed);
@@ -245,8 +244,8 @@ struct RasterDocument {
             if (!std::isfinite(width) || !std::isfinite(height) || width <= 0 || height <= 0) {
                 fz_throw(ctx, FZ_ERROR_GENERIC, "invalid page dimensions");
             }
-            const auto scale = std::min(2.0f, static_cast<float>(max_side) / std::max(width, height));
-            const auto rounded = static_cast<int>(max_side == kRasterSide ? kRasterRoundedSide : max_side);
+            const auto scale = std::min(2.0f, static_cast<float>(kRasterSide) / std::max(width, height));
+            const auto rounded = static_cast<int>(kRasterRoundedSide);
             const auto transform = fz_concat(fz_translate(-bounds.x0, -bounds.y0), fz_scale(scale, scale));
             const auto bbox = fz_make_irect(0, 0,
                 std::clamp(static_cast<int>(std::ceil(width * scale)), 1, rounded),
@@ -276,11 +275,11 @@ struct RasterDocument {
         throw Failure(failure.code, "page " + std::to_string(index + 1) + ": " + failure.what());
     }
 
-    PageRgb8 render(std::uint32_t index, std::stop_token stop, std::uint32_t max_side) {
+    PageRgb8 render(std::uint32_t index, std::stop_token stop) {
         if (stop.stop_requested()) throw Failure(ErrorCode::parse_failed, "parsing stopped");
         Lease reader(*this);
         auto* ctx = reader.context();
-        const auto pixmap = render_pixmap(reader, index, stop, max_side);
+        const auto pixmap = render_pixmap(reader, index, stop);
         auto* raw = pixmap.get();
         PageRgb8 rgb{index, static_cast<std::uint32_t>(fz_pixmap_width(ctx, raw)),
                     static_cast<std::uint32_t>(fz_pixmap_height(ctx, raw)), 0, {}};
@@ -1304,9 +1303,8 @@ void parse_document(WindowManager& windows, RasterDocument& document, const Page
     if (!golden.empty()) manifest.emplace(golden / "manifest.json", prefix, "]}");
     std::uint32_t submitted = 0;
     std::uint32_t segment = 0;
-    const auto max_side = document.page_count > 1 ? VisionEncoder::kGlobalImageSize : kRasterSide;
     windows.parse(selected.total_count(), document.page_count, [&](std::uint32_t index) {
-        auto rgb = document.render(selected.page_at(index), stop, max_side);
+        auto rgb = document.render(selected.page_at(index), stop);
         if (!golden.empty()) {
             OutputFile image(golden / ("page_" + std::to_string(rgb.page_index) + ".ppm"));
             image.append("P6\n" + std::to_string(rgb.width) + " " + std::to_string(rgb.height) + "\n255\n");
@@ -1315,10 +1313,6 @@ void parse_document(WindowManager& windows, RasterDocument& document, const Page
         }
         return rgb;
     }, [&](std::uint32_t start, EngineLimits limits) {
-        if (max_side != kRasterSide) {
-            limits.raster_page_bytes = raster_rgb_bytes(max_side);
-            limits.carry_bytes = limits.carry_bytes / kPageRgbBytes * limits.raster_page_bytes;
-        }
         const auto plan = plan_document_segment(work_dir, limits, start + 1, selected.total_count() - start);
         document.set_store(plan.mupdf_store_bytes);
         ++segment;
@@ -1349,8 +1343,7 @@ namespace ucor {
 DocumentPages WindowManager::open_document(const std::filesystem::path& path, std::stop_token stop) {
     const auto plan = engine::plan_document_segment(".", {1, true, 0, 0, 0}, 0, 1);
     const auto document = engine::open_raster_document(path, plan.mupdf_store_bytes);
-    const auto side = document->page_count > 1 ? VisionEncoder::kGlobalImageSize : engine::kRasterSide;
-    return {document->page_count, [document, stop, side](std::uint32_t index) { return document->render(index, stop, side); }};
+    return {document->page_count, [document, stop](std::uint32_t index) { return document->render(index, stop); }};
 }
 
 void parse_local_document(WindowManager& windows, const std::filesystem::path& input,

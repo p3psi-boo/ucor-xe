@@ -112,6 +112,8 @@ struct KernelTiming {
     X(sr_swa_sparse_attn) \
     X(swiglu_f16) \
     X(vision_assemble_features) \
+    X(vision_resize_x_rgb8) \
+    X(vision_resize_y_letterbox_norm) \
     X(vision_concat_clip_sam) \
     X(vision_pack_qkv) \
     X(vision_merge_heads) \
@@ -123,13 +125,7 @@ struct KernelTiming {
     X(xmx_gemm_bias_f16) \
     X(xmx_gemm_f16) \
     X(xmx_gemm_small_bias_f16) \
-    X(xmx_gemm_small_f16) \
-    X(clip_flash_attn_q8) \
-    X(sam_global_flash_attn_q8) \
-    X(vision_resize_x_rgb8) \
-    X(vision_resize_y_letterbox_norm) \
-    X(w4_soa_gemm_bias_f16) \
-    X(w4_soa_gemm_f16)
+    X(xmx_gemm_small_f16)
 
 #define UCOR_BATCH_KERNEL_IDS(X) \
     X(W4BatchedXmx, w4_batched_xmx) \
@@ -176,10 +172,6 @@ struct KernelTiming {
     X(Page2dRopeWriteKvInt4, page2d_rope_write_kv_int4) \
     X(SrSwaInt4BatchedDecode, sr_swa_int4_batched_decode) \
     X(SrSwaInt4SplitK, sr_swa_int4_splitk) \
-    X(W2SoaMoeCompactBatchedXmx, w2_soa_moe_compact_batched_xmx) \
-    X(W2SoaMoeCompactGateupSwiglu, w2_soa_moe_compact_gateup_swiglu) \
-    X(W2A8SoaMoeCompactBatchedXmx, w2a8_soa_moe_compact_batched_xmx) \
-    X(W2A8SoaMoeCompactGateupSwiglu, w2a8_soa_moe_compact_gateup_swiglu) \
     X(W4SoaBatchedLmHeadArgmax, w4_soa_batched_lm_head_argmax) \
     X(W4SoaBatchedXmx, w4_soa_batched_xmx) \
     X(W4SoaBatchedXmxAdd, w4_soa_batched_xmx_add) \
@@ -187,16 +179,10 @@ struct KernelTiming {
     X(W4SoaFusedQkvDashBatched, w4_soa_fused_qkv_dash_batched) \
     X(W4SoaMoeCompactBatchedXmx, w4_soa_moe_compact_batched_xmx) \
     X(W4SoaMoeCompactGateupSwiglu, w4_soa_moe_compact_gateup_swiglu) \
-    X(W4A8BatchedXmxAddWide, w4a8_batched_xmx_add_wide) \
-    X(W4A8BatchedXmxWide, w4a8_batched_xmx_wide) \
-    X(W4A8FusedGateupSwigluWide, w4a8_fused_gateup_swiglu_wide) \
     X(W4A8SoaBatchedLmHeadArgmax, w4a8_soa_batched_lm_head_argmax) \
     X(W4A8SoaBatchedXmx, w4a8_soa_batched_xmx) \
     X(W4A8SoaBatchedXmxAdd, w4a8_soa_batched_xmx_add) \
-    X(W4A8SoaBatchedXmxAddWide, w4a8_soa_batched_xmx_add_wide) \
-    X(W4A8SoaBatchedXmxWide, w4a8_soa_batched_xmx_wide) \
     X(W4A8SoaFusedGateupSwigluBatched, w4a8_soa_fused_gateup_swiglu_batched) \
-    X(W4A8SoaFusedGateupSwigluWide, w4a8_soa_fused_gateup_swiglu_wide) \
     X(W4A8SoaFusedQkvDashBatched, w4a8_soa_fused_qkv_dash_batched) \
     X(W4A8SoaMoeCompactBatchedXmx, w4a8_soa_moe_compact_batched_xmx) \
     X(W4A8SoaMoeCompactGateupSwiglu, w4a8_soa_moe_compact_gateup_swiglu)

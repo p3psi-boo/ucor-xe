@@ -9,7 +9,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cstring>
 #include <cmath>
 #include <initializer_list>
 #include <limits>
@@ -164,7 +163,7 @@ constexpr U kHidden = LlmEngine::kHiddenSize;
 constexpr U kWindow = 14;
 constexpr U kWindowTokens = kWindow * kWindow;
 constexpr U kMaxSamRows = 70 * 70;
-constexpr U kMaxGpuResizeSide = 2049;
+constexpr U kMaxGpuResizeSide = 2048;
 constexpr auto kPixelLut = [] {
     std::array<Half, 256> values{};
     for (U i = 0; i < values.size(); ++i) {
@@ -174,59 +173,65 @@ constexpr auto kPixelLut = [] {
 }();
 std::atomic<U> vision_workspace_gen{0};
 
+struct VisionWorkspace {
+    DeviceSpan rgb, x, norm, packed, fused, attn, merged, wide, sam, concat;
+    DeviceSpan global, local, sam_pos, clip_pos;
+    std::array<std::array<DeviceSpan, 2>, 12> local_rel{};
+    std::uint64_t end;
+
+    constexpr VisionWorkspace(std::uint64_t offset, U batches) : end(offset) {
+        const auto half = [&](std::uint64_t count) {
+            const DeviceSpan span{0, end, count * sizeof(Half)};
+            end = *align_up(end + span.byte_size, kTensorAlignment);
+            return span;
+        };
+        constexpr U side = VisionEncoder::kGlobalImageSize;
+        constexpr U spatial = VisionEncoder::kGlobalGridSide * VisionEncoder::kGlobalGridSide;
+        const U features = std::max(kMaxSamRows * 768, batches * (spatial + 1) * 1024);
+        rgb = half(side * side * 3);
+        x = half(features);
+        norm = half(features);
+        packed = half(features);
+        fused = half(features * 3);
+        attn = half(features);
+        merged = half(features);
+        wide = half(features * 4);
+        sam = half(batches * spatial * 1024);
+        concat = half(batches * spatial * 2048);
+        global = half(batches * spatial * kHidden);
+        local = half(16 * 100 * kHidden);
+        sam_pos = half(40 * 40 * 768);
+        clip_pos = half(101 * 1024);
+        for (const U layer : VisionEncoder::kSamGlobalLayers) {
+            for (auto& axis : local_rel[layer]) {
+                axis = half(79 * 64);
+            }
+        }
+    }
+};
+
+static_assert(VisionWorkspace(kV3PoolBytes[0], VisionEncoder::kMaxBatchViews).end <= kV3P0VisionOutOff);
+static_assert(VisionWorkspace(kV2PoolBytes[0], VisionEncoder::kMaxBatchViews).end <=
+              kV2PoolCapacities[0] - kV2P0VisionOutReserve);
+
 }
 
-struct VisionEncoder::Impl {
+struct VisionEncoder::Impl : VisionWorkspace {
     Runtime& runtime;
     const Model& model;
-    DeviceSpan rgb, x, norm, packed, fused, attn, merged, wide, sam, concat;
-    DeviceSpan global, local, sam_pos, clip_pos, im2col;
-    DeviceSpan raw_rgb{}, resize_tmp{}, resize_meta{}, rgb8_canvas{};
+    DeviceSpan im2col;
     const U workspace_gen = ++vision_workspace_gen;
-    std::array<std::array<DeviceSpan, 2>, 12> local_rel{};
-    std::uint64_t p0_output_begin;
+    const std::uint64_t p0_output_begin;
     const std::uint64_t p3_output_begin;
     std::vector<Half> pixels;
     bool positions_ready = false;
     bool command_buffer_enabled = true;
 
     Impl(Runtime& rt, const Model& weights)
-        : runtime(rt), model(weights), p3_output_begin(LlmEngine::p3_workspace_end(weights)),
+        : VisionWorkspace(weights.pool_weight_bytes(PoolId::P0), weights.has_batched_kv() ? kMaxBatchViews : 1),
+          runtime(rt), model(weights), p0_output_begin(weights.is_v3() ? kV3P0VisionOutOff : end),
+          p3_output_begin(LlmEngine::p3_workspace_end(weights)),
           pixels(std::size_t{kGlobalImageSize} * kGlobalImageSize * 3) {
-        auto offset = model.pool_weight_bytes(PoolId::P0);
-        auto alloc = [&](std::uint64_t elements) {
-            const DeviceSpan result{0, offset, elements};
-            offset = *align_up(offset + result.byte_size, kTensorAlignment);
-            return result;
-        };
-        const auto half = [&](std::uint64_t elements) { return alloc(elements * sizeof(Half)); };
-        const U batches = model.is_v3() ? kMaxBatchViews : 1;
-        rgb = half(pixels.size());
-        x = half(kMaxSamRows * 768);
-        norm = half(kMaxSamRows * 768);
-        packed = half(kMaxSamRows * 768);
-        fused = half(kMaxSamRows * 3 * 768);
-        attn = half(kMaxSamRows * 768);
-        merged = half(kMaxSamRows * 768);
-        wide = half(kMaxSamRows * 3072);
-        sam = half(batches * 256 * 1024);
-        concat = half(batches * 256 * 2048);
-        global = half(batches * 256 * kHidden);
-        local = half(16 * 100 * kHidden);
-        sam_pos = half(40 * 40 * 768);
-        clip_pos = half(101 * 1024);
-        for (const U layer : kSamGlobalLayers) {
-            for (auto& axis : local_rel[layer]) {
-                axis = half(79 * 64);
-            }
-        }
-        if (model.is_v3()) {
-            raw_rgb = alloc(std::uint64_t{kMaxGpuResizeSide} * kMaxGpuResizeSide * 3);
-            resize_tmp = alloc(std::uint64_t{kGlobalImageSize} * kMaxGpuResizeSide * 3);
-            resize_meta = alloc(1U << 20);
-            rgb8_canvas = alloc(4U << 20);
-        }
-        p0_output_begin = model.is_v3() ? kV3P0VisionOutOff : offset;
         const auto p3 = static_cast<U>(PoolId::P3);
         const auto p3_bytes = runtime.pool(p3).byte_size;
         const auto im2col_floor = model.has_batched_kv() ? p3_output_begin : model.pool_weight_bytes(PoolId::P3);
@@ -236,13 +241,13 @@ struct VisionEncoder::Impl {
         im2col = {p3, model.is_v3() ? kV3P3Im2ColOff : p3_bytes - kIm2colBytes, kIm2colBytes};
         if (model.is_v3() && (p3_output_begin > kV3P3Im2ColOff ||
                              kV3P3Im2ColOff + kIm2colBytes > p3_bytes ||
-                             runtime.pool(0).byte_size < kV3P0VisionOutEnd || offset > kV3P0VisionOutOff)) {
+                             runtime.pool(0).byte_size < kV3P0VisionOutEnd || end > kV3P0VisionOutOff)) {
             throw std::runtime_error("static pools do not fit the v3 vision workspace");
         }
         const auto p0_reserved = model.is_v3() ? kV3P0VisionOutEnd - kV3P0VisionOutOff
             : model.is_v2() ? kV2P0VisionOutReserve
             : std::uint64_t{LlmEngine::kPhysicalSlots} * kHidden * sizeof(Half);
-        if (runtime.pool(0).byte_size < p0_reserved || offset > runtime.pool(0).byte_size - p0_reserved) {
+        if (runtime.pool(0).byte_size < p0_reserved || end > runtime.pool(0).byte_size - p0_reserved) {
             throw std::runtime_error("P0 does not fit the vision workspace");
         }
     }
@@ -265,14 +270,7 @@ struct VisionEncoder::Impl {
     }
 
     void linear(DeviceSpan from, const std::string& name, DeviceSpan to, U rows, U out, U in) {
-        const auto weight_name = name + ".weight";
-        const auto weights = model.tensor(weight_name);
-        const auto bias = model.tensor(name + ".bias");
-        if (static_cast<DType>(model.tensor_entry(weight_name).dtype) == DType::W4G64_SOA_DG2) {
-            kernels::w4_soa_gemm_bias_f16(runtime, from, weights, bias, to, rows, out, in, {}, false);
-        } else {
-            gemm(from, weights, bias, to, rows, out, in);
-        }
+        gemm(from, model.tensor(name + ".weight"), model.tensor(name + ".bias"), to, rows, out, in);
     }
 
     void normalize(DeviceSpan from, const std::string& name, DeviceSpan to, U rows, U width, float eps) {
@@ -389,13 +387,13 @@ struct VisionEncoder::Impl {
             const auto q = slice(fused, 0, plane), k = slice(fused, plane, plane), v = slice(fused, 2 * plane, plane);
             op(KernelId::vision_pack_qkv, attn_rows * width, {wide, q, k, v, batches, tokens, heads});
             if (clip) {
-                kernels::clip_flash_attn_q8(runtime, q, k, v, attn, batches, tokens, {}, false);
+                kernels::clip_flash_attn(runtime, q, k, v, attn, batches, tokens, {}, false);
             } else {
                 const bool interpolated = !windows && side == 40;
                 const auto rh = interpolated ? local_rel[i][0] : model.tensor(layer + ".attn.rel_pos_h");
                 const auto rw = interpolated ? local_rel[i][1] : model.tensor(layer + ".attn.rel_pos_w");
                 const U axis = windows ? kWindow : side;
-                kernels::sam_global_flash_attn_q8(runtime, q, k, v, rh, rw, attn, batches, axis, axis, {}, false);
+                kernels::sam_global_flash_attn(runtime, q, k, v, rh, rw, attn, batches, axis, axis, {}, false);
             }
             op(KernelId::vision_merge_heads, attn_rows * width, {attn, merged, batches, tokens, heads});
             linear(merged, layer + attention + (clip ? "out_proj" : "proj"), packed, attn_rows, width, width);
@@ -460,67 +458,67 @@ struct VisionEncoder::Impl {
         runtime.upload_staged(slice(rgb, 0, bytes.size()), bytes);
     }
 
-    std::array<DeviceSpan, 3> upload_taps(U source, U target, std::uint64_t& offset) {
-        std::vector<U> first, offsets{0};
-        std::vector<std::int32_t> weights;
-        for (const auto& tap : filters(source, target)) {
-            first.push_back(tap.first);
+    static std::array<DeviceSpan, 3> resize_taps(U source, U target, DeviceSpan scratch,
+                                                 std::vector<std::int32_t>& meta) {
+        const auto taps = filters(source, target);
+        const auto start = meta.size();
+        for (const auto& tap : taps) meta.push_back(tap.first);
+        const auto first_bytes = (meta.size() - start) * sizeof(meta.front());
+        U count = 0;
+        meta.push_back(count);
+        for (const auto& tap : taps) {
+            count += tap.weights.size();
+            meta.push_back(count);
+        }
+        const auto weights_start = meta.size();
+        for (const auto& tap : taps) {
             for (const auto weight : tap.weights) {
-                weights.push_back(static_cast<std::int32_t>(std::round(weight * (1 << 22))));
+                meta.push_back(static_cast<std::int32_t>(std::round(weight * (1 << 22))));
             }
-            offsets.push_back(weights.size());
         }
-        std::array<DeviceSpan, 3> spans;
-        const std::array bytes{std::as_bytes(std::span{first}), std::as_bytes(std::span{offsets}),
-                               std::as_bytes(std::span{weights})};
-        for (std::size_t i = 0; i < spans.size(); ++i) {
-            if (offset + bytes[i].size() > resize_meta.byte_size - sizeof(kPixelLut)) {
-                throw std::logic_error("resize taps exceed the vision workspace");
-            }
-            spans[i] = slice(resize_meta, offset, bytes[i].size());
-            runtime.upload_staged(spans[i], bytes[i]);
-            offset += bytes[i].size();
-        }
-        return spans;
+        const auto offsets_bytes = (weights_start - start) * sizeof(meta.front()) - first_bytes;
+        const auto at = start * sizeof(meta.front());
+        return {slice(scratch, at, first_bytes), slice(scratch, at + first_bytes, offsets_bytes),
+                slice(scratch, at + first_bytes + offsets_bytes, count * sizeof(meta.front()))};
     }
 
     void prepare_global(const PageRgb8& page, const GoldenSink* golden, const std::string& prefix) {
         constexpr U side = kGlobalImageSize;
         const auto width = page.width >= page.height ? side :
-            static_cast<U>(std::nearbyint(double(page.width) / page.height * side));
+            std::max<U>(1U, static_cast<U>(std::nearbyint(double(page.width) / page.height * side)));
         const auto height = page.height >= page.width ? side :
-            static_cast<U>(std::nearbyint(double(page.height) / page.width * side));
-        if (!width || !height) {
-            throw std::invalid_argument("image aspect ratio cannot fit the global canvas");
-        }
+            std::max<U>(1U, static_cast<U>(std::nearbyint(double(page.height) / page.width * side)));
         const auto left = static_cast<U>(std::nearbyint((side - width) * 0.5));
         const auto top = static_cast<U>(std::nearbyint((side - height) * 0.5));
-        if (model.is_v3() && page.width <= kMaxGpuResizeSide && page.height <= kMaxGpuResizeSide) {
-            const auto stride = page.width * 3;
-            const auto bytes = std::as_bytes(std::span{page.pixels});
-            const auto input = slice(raw_rgb, 0, std::size_t{stride} * page.height);
-            if (page.row_bytes == stride) {
-                runtime.upload_staged(input, bytes.first(input.byte_size));
-            } else {
-                std::vector<std::byte> packed_rgb(input.byte_size);
-                for (U y = 0; y < page.height; ++y) {
-                    std::memcpy(packed_rgb.data() + std::size_t{y} * stride,
-                                bytes.data() + std::size_t{y} * page.row_bytes, stride);
-                }
-                runtime.upload_staged(input, packed_rgb);
-            }
-            std::uint64_t offset = 0;
-            const auto [first_x, offsets_x, weights_x] = upload_taps(page.width, width, offset);
-            const auto [first_y, offsets_y, weights_y] = upload_taps(page.height, height, offset);
-            const auto lut = slice(resize_meta, resize_meta.byte_size - sizeof(kPixelLut), sizeof(kPixelLut));
+        const auto input_bytes = std::uint64_t{page.row_bytes} * page.height;
+        const auto intermediate_bytes = std::uint64_t{width} * page.height * 3;
+        constexpr auto canvas_bytes = std::uint64_t{side} * side * 3;
+        constexpr auto taps_reserve = 256ULL << 10;
+        const auto intermediate_at = std::max(input_bytes, canvas_bytes);
+        if (page.width <= kMaxGpuResizeSide && page.height <= kMaxGpuResizeSide &&
+            intermediate_at + intermediate_bytes + taps_reserve + sizeof(kPixelLut) + 3 <= wide.byte_size) {
+            const auto meta_at = *align_up(intermediate_at + intermediate_bytes, alignof(std::int32_t));
+            const auto raw_rgb = slice(wide, 0, intermediate_at);
+            const auto input = slice(raw_rgb, 0, input_bytes);
+            const auto intermediate = slice(wide, intermediate_at, intermediate_bytes);
+            const auto scratch = slice(wide, meta_at, taps_reserve);
+            const auto lut = slice(wide, meta_at + taps_reserve, sizeof(kPixelLut));
+            std::vector<std::int32_t> meta;
+            const auto [first_x, offsets_x, weights_x] = resize_taps(page.width, width, scratch, meta);
+            const auto [first_y, offsets_y, weights_y] = resize_taps(page.height, height, scratch, meta);
+            const auto bytes = std::as_bytes(std::span{meta});
+            runtime.upload_staged(input, std::as_bytes(std::span{page.pixels}).first(input_bytes));
+            runtime.upload_staged(slice(scratch, 0, bytes.size()), bytes);
             runtime.upload_staged(lut, std::as_bytes(std::span{kPixelLut}));
-            kernels::vision_resize_x_rgb8(runtime, input, first_x, offsets_x, weights_x, resize_tmp,
-                stride, page.height, width);
-            kernels::vision_resize_y_letterbox_norm(runtime, resize_tmp, first_y, offsets_y, weights_y,
-                lut, rgb8_canvas, rgb, width, height, side, left, top, golden != nullptr);
+            kernels::vision_resize_x_rgb8(runtime, input, first_x, offsets_x, weights_x, intermediate,
+                                          page.row_bytes, page.height, width);
+            const auto rgb8_canvas = slice(raw_rgb, 0, canvas_bytes);
+            kernels::vision_resize_y_letterbox_norm(runtime, intermediate, first_y, offsets_y, weights_y,
+                                                     lut, rgb8_canvas, rgb, width, height, side, left, top,
+                                                     golden != nullptr);
             if (golden) {
-                std::vector<std::byte> canvas(std::size_t{side} * side * 3);
-                runtime.download(slice(rgb8_canvas, 0, canvas.size()), canvas);
+                std::vector<std::byte> canvas(canvas_bytes);
+                runtime.download(rgb8_canvas, canvas);
                 (*golden)(prefix + "_global_rgb8", "u8", std::array<U, 3>{side, side, 3}, canvas);
             }
             return;
@@ -579,10 +577,10 @@ struct VisionEncoder::Impl {
             throw std::invalid_argument("vision output must use a free region in P0 or P3");
         }
         const auto begin = output.pool == p0 ? p0_output_begin : p3_output_begin;
-        const auto end = output.pool == p3 ? im2col.byte_offset :
+        const auto output_end = output.pool == p3 ? im2col.byte_offset :
             model.is_v3() ? kV3P0VisionOutEnd : runtime.pool(p0).byte_size;
-        if (output.byte_offset < begin || output.byte_offset > end || output.byte_offset % alignof(Half) != 0 ||
-            output.byte_size < bytes || output.byte_size > end - output.byte_offset) {
+        if (output.byte_offset < begin || output.byte_offset > output_end || output.byte_offset % alignof(Half) != 0 ||
+            output.byte_size < bytes || output.byte_size > output_end - output.byte_offset) {
             throw std::invalid_argument("vision output cannot hold the page embeddings within a free region");
         }
         output.byte_size = bytes;
@@ -630,7 +628,7 @@ std::uint32_t VisionEncoder::max_token_count(U document_pages) const {
 
 std::uint64_t VisionEncoder::transient_host_bytes(U document_pages, bool golden) const {
     constexpr auto rgb = std::uint64_t{3};
-    const auto input = document_pages > 1 ? kGlobalImageSize : engine::kRasterRoundedSide;
+    constexpr auto input = engine::kRasterRoundedSide;
     const auto resize_bytes = [&](U width, U height) {
         const auto size = std::max(width, height);
         const auto taps = 2 * (4 * (static_cast<std::uint64_t>(input) + size) + size);
@@ -727,7 +725,7 @@ std::vector<VisionOutput> VisionEncoder::encode_batch(std::span<const PageRgb8> 
     result.reserve(pages.size());
     if (pages.empty()) return result;
     if (!wait.empty()) s.runtime.marker(wait);
-    if (!s.model.is_v3() ||
+    if (!s.model.has_batched_kv() ||
         std::ranges::any_of(spans, [](DeviceSpan span) {
             return span.byte_size != std::uint64_t{kGlobalTokens} * kHidden * sizeof(Half);
         })) {

@@ -698,7 +698,7 @@ ZeModule load_ze_module(const ZeBackend& ze, const Ocloc& ocloc, const std::file
 }
 
 bool optional_w4a8_kernel(std::string_view name) noexcept {
-    return name.starts_with("w4a8_") || name.starts_with("w2a8_") || name == "quantize_rows_i8" || name == "quantize_dual_rows_i8" ||
+    return name.starts_with("w4a8_") || name == "quantize_rows_i8" || name == "quantize_dual_rows_i8" ||
            name == "rms_norm_quantize_i8_batched";
 }
 
@@ -1359,7 +1359,7 @@ void Runtime::ensure_pools(const std::array<std::uint64_t, kDevicePoolCount>& ca
     }
     const auto max_allocation = impl_->ze ? impl_->ze->properties.maxMemAllocSize :
         device_info<cl_ulong>(impl_->device, CL_DEVICE_MAX_MEM_ALLOC_SIZE);
-    if (capacities == kV3W4PoolCapacities || capacities == kV3W2PoolCapacities) {
+    if (capacities == kV3PoolCapacities) {
         constexpr auto reserve = 16ULL << 20;
         if (max_allocation < *std::ranges::max_element(capacities) + reserve) {
             throw std::runtime_error("Arc A380 does not fit the largest v3 pool with 16 MiB of headroom");
@@ -1689,8 +1689,7 @@ void Runtime::compile_kernel_dir(const std::filesystem::path& dir, std::string_v
     std::string w4a8_build_error;
     for (const auto& path : sources) {
         const auto file = path.filename();
-        const auto module_options = file == "xmx_gemm_f16.cl" || file == "sam_global_flash_attn.cl" ||
-                                    file == "clip_flash_attn.cl" ?
+        const auto module_options = file == "xmx_gemm_f16.cl" ?
             build_options + " -cl-intel-256-GRF-per-thread" : build_options;
 
         Program program;
@@ -1978,7 +1977,7 @@ bool Runtime::begin_record(const CommandBufferKey& key) {
             return false;
         }
     }
-    constexpr std::size_t max_llm_graphs = 10;
+    constexpr std::size_t max_llm_graphs = 32;
     constexpr std::size_t max_vision_graphs = 10;
     const bool llm = key.graph_kind < 10;
     std::size_t count = 0;

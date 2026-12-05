@@ -11,10 +11,12 @@ namespace ucor {
 
 class Tokenizer;
 
+enum DraftSource : std::uint8_t { shared_history = 1, local_history, structure_template };
+
 struct DraftProposal {
     Draft draft{};
     std::uint32_t match_len = 0;
-    std::uint8_t source = 0;
+    DraftSource source{};
 };
 
 class Drafter {

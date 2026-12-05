@@ -11,10 +11,7 @@ namespace ucor::engine {
 inline constexpr std::uint64_t kMiB = 1024 * 1024;
 inline constexpr std::uint32_t kRasterSide = 2048;
 inline constexpr std::uint32_t kRasterRoundedSide = kRasterSide + 1;
-constexpr std::uint64_t raster_rgb_bytes(std::uint32_t side) {
-    return std::uint64_t{side} * side * 3;
-}
-inline constexpr std::uint64_t kPageRgbBytes = raster_rgb_bytes(kRasterRoundedSide);
+inline constexpr std::uint64_t kPageRgbBytes = std::uint64_t{kRasterRoundedSide} * kRasterRoundedSide * 3;
 
 struct ResourceFailure : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -55,7 +52,6 @@ struct EngineLimits {
     std::uint32_t max_segment_pages;
     bool natural_window;
     std::uint64_t carry_bytes, fixed_host_bytes, host_bytes_per_page;
-    std::uint64_t raster_page_bytes = kPageRgbBytes;
 };
 
 struct SegmentPlan {

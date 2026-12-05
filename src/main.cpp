@@ -72,7 +72,8 @@ constexpr std::string_view usage =
     "ucor-xe bench --model FILE [IMAGE_OR_PDF] [--decode-tokens N] [--profile] [--ignore-eos]\n"
     "v2/v3 options: [--batch-pages N | --strict-serial] [--w4a8] [--no-cmd-buf]\n"
     "  --batch-pages: v2: 1..16 default 15, v3: 1..64 default 64\n"
-    "parse and serve accept --no-speculative. All commands accept --kernels DIR and --backend auto|l0|ocl (default auto).\n"
+    "parse and serve reserve one draft row unless --no-speculative is set.\n"
+    "All commands accept --kernels DIR and --backend auto|l0|ocl (default auto).\n"
     "UCOR_XE_MODEL can supply --model. UCOR_XE_WEB_DIR can supply --web-dir.\n";
 
 template<class Number>
