@@ -130,7 +130,11 @@ export function mergeBatchResults(record: TaskRecord, fileStates: ExtractResultI
         localUploadError: prev.localUploadError
       };
     }
-    return serverItem ?? prev;
+    if (!serverItem) return prev;
+    if (prev.remoteZipExpired && serverItem.full_zip_url === prev.full_zip_url) {
+      return { ...serverItem, remoteZipExpired: true };
+    }
+    return serverItem;
   }));
 }
 

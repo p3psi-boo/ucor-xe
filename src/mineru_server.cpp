@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -32,6 +33,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <strings.h>
+#include <syncstream>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <thread>
@@ -49,6 +51,12 @@ using Json = nlohmann::json;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 constexpr auto max_json_bytes = 1U << 20;
+
+std::string normalize_header_token(std::string_view value) {
+    const auto first = value.find_first_not_of(" \t");
+    return first == value.npos ? std::string{} :
+        lowercase(std::string(value.substr(first, value.find_last_not_of(" \t") - first + 1)));
+}
 
 std::string hex(std::span<const unsigned char> bytes) {
     std::string result;
@@ -78,9 +86,10 @@ void reply(httplib::Response& response, Json data) {
                       {"data", std::move(data)}});
 }
 
-void reject(httplib::Response& response, ErrorCode code, const char* message, int status = 200) {
-    answer(response, {{"code", static_cast<int>(code)}, {"msg", message},
-                      {"trace_id", random_id()}}, status);
+Json reject(httplib::Response& response, ErrorCode code, const char* message, int status = 200) {
+    Json body{{"code", static_cast<int>(code)}, {"msg", message}, {"trace_id", random_id()}};
+    answer(response, body, status);
+    return body;
 }
 
 using FileDescriptor = std::unique_ptr<int, decltype([](int* fd) {
@@ -499,6 +508,48 @@ constexpr std::string_view id_pattern = "([a-f0-9]{32})";
 const auto upload_route = std::string(upload_prefix) + std::string(id_pattern);
 const auto download_route = std::string(download_prefix) + std::string(id_pattern) + "\\" + std::string(download_suffix);
 
+std::string_view log_route(const httplib::Request* request) {
+    if (!request) return "<connection>";
+    const std::string_view path = request->path;
+    if (request->method == "PUT" && path.starts_with(upload_prefix)) return "PUT /uploads/:token";
+    if (request->method == "GET" || request->method == "HEAD") {
+        if (path.starts_with(download_prefix)) return "GET /results/:token.zip";
+        if (path.starts_with(kGetBatch.substr(0, kGetBatch.find('{')))) return "GET /api/v4/extract-results/batch/:id";
+        if (path.starts_with(kGetTask.substr(0, kGetTask.find('{')))) return "GET /api/v4/extract/task/:id";
+        if (path == "/health") return "GET /health";
+    }
+    if (request->method == "POST") {
+        if (path == kPrepareUploads) return "POST /api/v4/file-urls/batch";
+        if (path == kSubmitUrl) return "POST /api/v4/extract/task";
+        if (path == kSubmitUrls) return "POST /api/v4/extract/task/batch";
+    }
+    return "<unmatched>";
+}
+
+struct UploadProgress {
+    Clock::time_point started = Clock::now();
+    std::uint64_t received_bytes = 0;
+};
+
+void log_http_error(const httplib::Request* request, Json entry, const UploadProgress* upload = nullptr) {
+    entry["route"] = log_route(request);
+    if (request && request->has_header("Content-Length")) {
+        entry["content_length"] = request->get_header_value_u64("Content-Length");
+    }
+    if (upload) {
+        entry["received_bytes"] = upload->received_bytes;
+        entry["elapsed_ms"] = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - upload->started).count();
+    }
+    std::osyncstream(std::cerr) << "mineru_http_error " << dump(entry) << std::endl;
+}
+
+void reject_http(const httplib::Request& request, httplib::Response& response, ErrorCode code,
+                 const char* message, int status, const UploadProgress* upload = nullptr) {
+    auto entry = reject(response, code, message, status);
+    entry["status"] = status;
+    log_http_error(&request, std::move(entry), upload);
+}
+
 struct Task {
     std::string id;
     std::string batch_id;
@@ -580,6 +631,7 @@ struct MinerUServer::Impl {
     std::unordered_map<std::string, std::shared_ptr<Task>> downloads;
     std::unordered_map<std::string, Batch> batches;
     static constexpr std::size_t kMaxPendingTasks = 256;
+    static constexpr std::size_t kMaxWaitingUploads = 256;
     std::deque<std::shared_ptr<Task>> pending;
     std::multimap<Clock::time_point, Delivery> callbacks;
     std::set<std::string> active_callback_urls;
@@ -684,11 +736,19 @@ struct MinerUServer::Impl {
             }
             {
                 std::lock_guard lock(mutex);
-                if (!upload && new_tasks.size() > kMaxPendingTasks - pending.size()) {
+                const auto now = Clock::now();
+                if (upload) {
+                    for (auto& entry : batches) expire_uploads(entry.second, now);
+                    if (new_tasks.size() + static_cast<std::size_t>(std::ranges::count_if(uploads, [](const auto& entry) {
+                            return entry.second->result.state == TaskState::waiting_file;
+                        })) > kMaxWaitingUploads) {
+                        throw Failure(ErrorCode::queue_full, "waiting upload queue is full");
+                    }
+                } else if (new_tasks.size() > kMaxPendingTasks - pending.size()) {
                     throw Failure(ErrorCode::queue_full, "OCR task queue is full");
                 }
                 if (batch) {
-                    batches.emplace(id, Batch{new_tasks, Clock::now() + kUploadLifetime, new_tasks.size(), {}});
+                    batches.emplace(id, Batch{new_tasks, now + kUploadLifetime, new_tasks.size(), {}});
                 }
                 for (const auto& task : new_tasks) {
                     tasks.emplace(task->id, task);
@@ -706,37 +766,74 @@ struct MinerUServer::Impl {
     }
 
     void put(const httplib::Request& request, httplib::Response& response, const httplib::ContentReader& read) {
+        UploadProgress progress;
+        const auto fail = [&](ErrorCode code, const char* message, int status) {
+            response.set_header("Connection", "close");
+            reject_http(request, response, code, message, status, &progress);
+        };
+        const auto content_length = request.get_header_value_u64("Content-Length");
+        if (content_length > config.max_file_bytes) {
+            fail(ErrorCode::file_too_large, "input exceeds configured byte limit", 413);
+            return;
+        }
+        const auto [type, types_end] = request.headers.equal_range("Content-Type");
+        if (std::any_of(type, types_end, [](const auto& header) {
+                const std::string_view value = header.second;
+                return normalize_header_token(value.substr(0, value.find(';'))) == "multipart/form-data";
+            })) {
+            fail(ErrorCode::invalid_content_type, "multipart/form-data is not supported for raw uploads", 415);
+            return;
+        }
+        const auto [encoding, encodings_end] = request.headers.equal_range("Content-Encoding");
+        if (std::any_of(encoding, encodings_end, [](const auto& header) {
+                std::string_view value = header.second;
+                for (;;) {
+                    const auto comma = value.find(',');
+                    const auto token = normalize_header_token(value.substr(0, comma));
+                    if (!token.empty() && token != "identity") return true;
+                    if (comma == value.npos) return false;
+                    value.remove_prefix(comma + 1);
+                }
+            })) {
+            fail(ErrorCode::invalid_content_type, "unsupported Content-Encoding", 415);
+            return;
+        }
         std::shared_ptr<Task> task;
+        fs::path path;
         {
             std::lock_guard lock(mutex);
             const auto target = uploads.find(request.matches[1].str());
             if (target == uploads.end()) {
-                reject(response, ErrorCode::task_not_found, "upload not found", 404);
+                fail(ErrorCode::task_not_found, "upload not found", 404);
                 return;
             }
             task = target->second;
             if (Clock::now() >= batches.at(task->batch_id).expires) {
-                reject(response, ErrorCode::access_denied, "upload URL expired", 403);
+                fail(ErrorCode::access_denied, "upload URL expired", 403);
                 return;
             }
             if (task->uploading) {
-                reject(response, ErrorCode::task_running, "upload in progress", 409);
+                fail(ErrorCode::task_running, "upload in progress", 409);
                 return;
             }
             if (task->result.state != TaskState::waiting_file) {
                 response.status = 200;
                 return;
             }
+            path = task->directory / "input";
             task->uploading = true;
         }
-        const auto path = task->directory / "input";
         try {
             fs::create_directories(task->directory);
             InputFile file(path, config.max_file_bytes);
-            file.expect(request.get_header_value_u64("Content-Length"));
-            const auto received = read([&](const char* data, std::size_t size) { return file.append(data, size); });
+            file.expect(content_length);
+            const auto received = read([&](const char* data, std::size_t size) {
+                progress.received_bytes += size;
+                return file.append(data, size);
+            });
             file.close();
             if (response.status == 413) throw Failure(ErrorCode::file_too_large, "input exceeds configured byte limit");
+            if (response.status == 415) throw Failure(ErrorCode::invalid_content_type, "unsupported Content-Encoding");
             if (!received) throw Failure(ErrorCode::read_failed, "upload did not finish");
             if (file.size == 0) throw Failure(ErrorCode::empty_file, "empty upload");
             {
@@ -755,21 +852,35 @@ struct MinerUServer::Impl {
             }
             changed.notify_all();
             response.status = 200;
-        } catch (const std::exception& failure) {
+        } catch (...) {
             std::error_code ignored;
             fs::remove(path, ignored);
             {
                 std::lock_guard lock(mutex);
                 task->uploading = false;
             }
-            const auto* api = dynamic_cast<const Failure*>(&failure);
-            const auto code = api ? api->code : ErrorCode::internal_error;
-            response.set_header("Connection", "close");
-            const auto* filesystem = dynamic_cast<const fs::filesystem_error*>(&failure);
-            const bool disk_full = dynamic_cast<const DiskFull*>(&failure) ||
-                                   (filesystem && filesystem->code() == std::errc::no_space_on_device);
-            reject(response, code, failure.what(), disk_full ? 507 :
-                   code == ErrorCode::access_denied ? 403 : code == ErrorCode::file_too_large ? 413 : api ? 400 : 500);
+            if (response.status == 413) {
+                response.set_header("Connection", "close");
+                response.user_data.set("upload_progress", progress);
+                return;
+            }
+            try {
+                throw;
+            } catch (const Failure& failure) {
+                const auto code = failure.code;
+                fail(code, failure.what(), code == ErrorCode::access_denied ? 403 :
+                     code == ErrorCode::file_too_large ? 413 : code == ErrorCode::invalid_content_type ? 415 : 400);
+            } catch (const DiskFull&) {
+                fail(ErrorCode::internal_error, "insufficient disk space for input file", 507);
+            } catch (const fs::filesystem_error& failure) {
+                if (failure.code() == std::errc::no_space_on_device || failure.code().value() == EDQUOT) {
+                    fail(ErrorCode::internal_error, "insufficient disk space for input file", 507);
+                } else {
+                    fail(ErrorCode::internal_error, "could not prepare input file", 500);
+                }
+            } catch (...) {
+                fail(ErrorCode::internal_error, "internal server error", 500);
+            }
         }
     }
 
@@ -967,6 +1078,8 @@ struct MinerUServer::Impl {
         const auto token = "Bearer " + config.bearer_token;
         const FileDescriptor web_root(config.web_dir.empty() ? nullptr :
             new int(::open(config.web_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+        http.set_read_timeout(60, 0);
+        http.set_write_timeout(60, 0);
         http.set_payload_max_length(static_cast<std::size_t>(config.max_file_bytes));
         http.set_ipv6_v6only(false);
         http.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
@@ -994,12 +1107,6 @@ struct MinerUServer::Impl {
             return httplib::Server::HandlerResponse::Handled;
         });
         http.set_pre_request_handler([&](const httplib::Request& request, httplib::Response& response) {
-            if (request.method == "PUT" && std::regex_match(request.path, upload_pattern) &&
-                request.get_header_value_u64("Content-Length") > config.max_file_bytes) {
-                response.set_header("Connection", "close");
-                reject(response, ErrorCode::file_too_large, "input exceeds configured byte limit", 413);
-                return httplib::Server::HandlerResponse::Handled;
-            }
             if (request.method == "POST" &&
                 (request.path == kSubmitUrl || request.path == kSubmitUrls || request.path == kPrepareUploads) &&
                 request.get_header_value_u64("Content-Length") > max_json_bytes) {
@@ -1010,12 +1117,21 @@ struct MinerUServer::Impl {
             return httplib::Server::HandlerResponse::Unhandled;
         });
         http.set_error_handler([&](const httplib::Request& request, httplib::Response& response) {
-            if (response.body.empty() && request.method == "PUT" && std::regex_match(request.path, upload_pattern) &&
-                (response.status == 413 || request.get_header_value_u64("Content-Length") > config.max_file_bytes))
-                reject(response, ErrorCode::file_too_large, "input exceeds configured byte limit", 413);
+            if (!response.body.empty() || request.method != "PUT" || !std::regex_match(request.path, upload_pattern)) return;
+            const auto* progress = response.user_data.get<UploadProgress>("upload_progress");
+            if (response.status == 413) {
+                reject_http(request, response, ErrorCode::file_too_large, "input exceeds configured byte limit", 413, progress);
+            } else {
+                reject_http(request, response, ErrorCode::read_failed, httplib::status_message(response.status), response.status);
+            }
         });
-        http.set_exception_handler([](const httplib::Request&, httplib::Response& response, std::exception_ptr) {
-            reject(response, ErrorCode::internal_error, "internal server error", 500);
+        http.set_exception_handler([](const httplib::Request& request, httplib::Response& response, std::exception_ptr) {
+            if (request.method == "PUT") response.set_header("Connection", "close");
+            reject_http(request, response, ErrorCode::internal_error, "internal server error", 500);
+        });
+        http.set_error_logger([](const httplib::Error& error, const httplib::Request* request) {
+            log_http_error(request, {{"status", nullptr}, {"code", static_cast<int>(error)},
+                                     {"msg", httplib::to_string(error)}, {"trace_id", nullptr}});
         });
         http.Post(std::string(kSubmitUrl), [&](const auto& req, auto& res, const auto& read) {
             submit(req, res, read, false, false);
@@ -1055,7 +1171,7 @@ struct MinerUServer::Impl {
                 std::lock_guard lock(mutex);
                 const auto task = downloads.find(req.matches[1].str());
                 if (task == downloads.end()) {
-                    reject(res, ErrorCode::task_not_found, "result ZIP not found", 404);
+                    reject_http(req, res, ErrorCode::task_not_found, "result ZIP not found", 404);
                     return;
                 }
                 file = std::make_shared<std::ifstream>(task->second->directory / "full.zip",
@@ -1064,7 +1180,7 @@ struct MinerUServer::Impl {
             }
             const auto size = file->tellg();
             if (size < 0) {
-                reject(res, ErrorCode::read_failed, "could not open result ZIP", 404);
+                reject_http(req, res, ErrorCode::read_failed, "could not open result ZIP", 404);
                 return;
             }
             for (auto& ch : name) {

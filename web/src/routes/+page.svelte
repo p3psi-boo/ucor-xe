@@ -41,11 +41,12 @@
   import {
     AuthError,
     BatchExpiredError,
+    UploadError,
     downloadResultZip,
     getBatchExtractResults,
     getHealth,
+    headResultZip,
     requestBatchUploadUrls,
-    resolveResultUrl,
     uploadFileToUrl
   } from '$lib/api';
   import { isEditableTarget, isRenderableBbox } from '$lib/bbox';
@@ -65,7 +66,7 @@
     terminalStates,
     withBatchStates
   } from '$lib/format';
-  import { copyTextCompat, documentOutline, downloadBlob, interactiveBlocks, layoutPages, safeDownloadName } from '$lib/interactive-markdown';
+  import { copyTextCompat, documentOutline, downloadBlob, downloadUrl, interactiveBlocks, layoutPages, safeDownloadName } from '$lib/interactive-markdown';
   import {
     applyTheme,
     clearToken,
@@ -99,6 +100,9 @@
   import { MAX_PREVIEW_ZIP_BYTES, PreviewTooLargeError, parseZipArtifacts } from '$lib/zip';
 
   const MAX_PREVIEW_PDF_BYTES = 64 * 1024 * 1024;
+  const MAX_UPLOAD_RETRIES = 2;
+  const UPLOAD_RETRY_DELAYS_MS = [1000, 2000];
+  const IN_PROGRESS_POLL_DELAYS_MS = [1000, 1500, 2000, 3000];
 
   type View = 'new' | 'tasks' | 'api' | 'detail';
   type ResultTab = 'markdown' | 'json';
@@ -215,9 +219,10 @@
   const canDownloadZip = $derived(
     Boolean(
       selectedTask &&
-        (selectedTask.status !== 'expired'
-          ? selectedFileState?.full_zip_url || hasCachedZip
-          : hasCachedZip)
+        (hasCachedZip ||
+          (selectedTask.status !== 'expired' &&
+            selectedFileState?.full_zip_url &&
+            !selectedFileState?.remoteZipExpired))
     )
   );
   const isPdfOriginal = $derived(
@@ -366,13 +371,24 @@
 
         if (record.status !== 'expired' && item.full_zip_url &&
             tasks.some((task) => task.task_id === record.task_id && task.status !== 'expired')) {
+          if (item.remoteZipExpired) {
+            throw new BatchExpiredError('服务端结果已过期或已清理，无法下载远端压缩包');
+          }
           const netBlob = await downloadResultZip(item.full_zip_url);
           if (!tasks.some((task) => task.task_id === record.task_id)) return;
-          await saveZip(record.task_id, dataId, netBlob).catch(() => undefined);
+          const saved = await saveZip(record.task_id, dataId, netBlob)
+            .then(() => true)
+            .catch(() => false);
+          if (selectedTaskId === record.task_id && selectedDataId === dataId) {
+            hasCachedZip = saved;
+          }
           current.results[dataId] = await parseZipArtifacts(await netBlob.arrayBuffer());
           changed = true;
         }
       } catch (caught) {
+        if (caught instanceof BatchExpiredError && item.full_zip_url) {
+          markRemoteZipExpired(record.task_id, dataId, item.full_zip_url);
+        }
         setArtifactError(
           record.task_id,
           dataId,
@@ -517,6 +533,62 @@
         };
   }
 
+  function sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => window.setTimeout(resolve, ms));
+  }
+
+  async function uploadFileWithRecovery(
+    batchId: string,
+    uploadUrl: string,
+    file: File,
+    dataId: string
+  ): Promise<{ ok: boolean; serverItem?: ExtractResultItem; error?: string }> {
+    for (let attempt = 0; attempt <= MAX_UPLOAD_RETRIES; attempt += 1) {
+      try {
+        await uploadFileToUrl(uploadUrl, file);
+        return { ok: true };
+      } catch (caught) {
+        if (!(caught instanceof UploadError) || !caught.retryable) {
+          return {
+            ok: false,
+            error: caught instanceof Error ? caught.message : '文件上传失败'
+          };
+        }
+
+        const isConflict = caught.inProgress || caught.status === 409;
+        const maxPolls = isConflict ? IN_PROGRESS_POLL_DELAYS_MS.length : 0;
+        for (let poll = 0; poll <= maxPolls; poll += 1) {
+          let serverItem: ExtractResultItem | undefined;
+          try {
+            const batchItems = await getBatchExtractResults(batchId);
+            serverItem = batchItems.find((item) => item.data_id === dataId);
+          } catch (checkError) {
+            if (checkError instanceof AuthError || checkError instanceof BatchExpiredError) {
+              throw checkError;
+            }
+          }
+
+          if (serverItem && serverItem.state !== 'waiting-file') {
+            return { ok: serverItem.state !== 'failed', serverItem };
+          }
+
+          if (poll < maxPolls) {
+            await sleepMs(IN_PROGRESS_POLL_DELAYS_MS[poll]);
+          }
+        }
+
+        if (attempt >= MAX_UPLOAD_RETRIES) {
+          return { ok: false, error: caught.message };
+        }
+
+        if (!isConflict) {
+          await sleepMs(UPLOAD_RETRY_DELAYS_MS[attempt] ?? 2000);
+        }
+      }
+    }
+    return { ok: false, error: '文件上传失败' };
+  }
+
   async function submitFilesBatch(submittedFiles: File[], snapshot: SubmitOptions): Promise<void> {
     if (health?.auth_required && !hasToken) {
       tokenModalOpen = true;
@@ -561,41 +633,78 @@
       await openTask(batch_id);
 
       let uploadedCount = 0;
+      let lastUploadError = '';
       for (let index = 0; index < submittedFiles.length; index += 1) {
         const uploadUrl = file_urls[index];
+        const dataId = data_ids[index];
         let uploadError: string | undefined;
+        let recoveredItem: ExtractResultItem | undefined;
         if (!uploadUrl) {
           uploadError = '服务端未分配上传地址';
+          lastUploadError = uploadError;
         } else {
-          try {
-            await uploadFileToUrl(uploadUrl, submittedFiles[index]);
+          const outcome = await uploadFileWithRecovery(
+            batch_id,
+            uploadUrl,
+            submittedFiles[index],
+            dataId
+          );
+          if (outcome.serverItem) {
+            recoveredItem = outcome.serverItem;
+          }
+          if (outcome.ok) {
             uploadedCount += 1;
-          } catch (caught) {
-            uploadError = caught instanceof Error ? caught.message : '文件上传失败';
+          } else if (!outcome.serverItem) {
+            uploadError = outcome.error ?? '文件上传失败';
+            lastUploadError = uploadError;
           }
         }
         persist(
           tasks.map((item) =>
             item.task_id === batch_id && item.status !== 'expired'
-              ? withBatchStates(item, item.file_states.map((file) =>
-                  file.data_id === data_ids[index] && file.state === 'waiting-file'
-                    ? {
+              ? withBatchStates(
+                  item,
+                  item.file_states.map((file) => {
+                    if (file.data_id !== dataId) return file;
+                    if (recoveredItem) {
+                      return recoveredItem;
+                    }
+                    if (file.state === 'waiting-file') {
+                      return {
                         ...file,
                         state: uploadError === undefined ? 'pending' : 'failed',
                         err_msg: uploadError ?? '',
                         localUploadError: uploadError
-                      }
-                    : file
-                ))
+                      };
+                    }
+                    return file;
+                  })
+                )
               : item
           )
         );
+        if (
+          recoveredItem?.state === 'done' &&
+          selectedTaskId === batch_id &&
+          selectedDataId === dataId
+        ) {
+          const currentTask = tasks.find((item) => item.task_id === batch_id);
+          if (currentTask) {
+            const cached = await loadResult(batch_id).catch(() => undefined);
+            await hydrateDoneFiles(currentTask, cached ?? result ?? undefined, dataId);
+          }
+        }
       }
 
       if (uploadedCount > 0) {
         void refreshTasks();
       } else {
-        pushToast('所有文件上传均失败，请检查文件大小或网络后重试', 'error');
+        pushToast(
+          submittedFiles.length === 1 && lastUploadError
+            ? lastUploadError
+            : '所有文件上传均失败，请检查文件大小或网络后重试',
+          'error'
+        );
       }
     } catch (caught) {
       if (caught instanceof AuthError) {
@@ -733,37 +842,63 @@
     );
   }
 
+  function markRemoteZipExpired(taskId: string, dataId: string, fullZipUrl?: string): void {
+    persist(
+      tasks.map((task) => {
+        if (task.task_id !== taskId) return task;
+        let changed = false;
+        const nextStates = task.file_states.map((file, idx) => {
+          const itemDataId = file.data_id ?? task.data_ids?.[idx] ?? '';
+          const sameTarget =
+            itemDataId === dataId || Boolean(fullZipUrl && file.full_zip_url === fullZipUrl);
+          if (sameTarget && !file.remoteZipExpired) {
+            changed = true;
+            return { ...file, remoteZipExpired: true };
+          }
+          return file;
+        });
+        return changed ? { ...task, file_states: nextStates } : task;
+      })
+    );
+  }
+
   async function exportZip(): Promise<void> {
     const targetTask = selectedTask;
     const targetTaskId = selectedTaskId;
     const targetDataId = selectedDataId;
     const targetFileName = selectedArtifactName;
     const targetZipUrl = selectedFileState?.full_zip_url ?? '';
+    const remoteExpired = Boolean(selectedFileState?.remoteZipExpired);
     if (!targetTaskId || !targetDataId || zipDownloading) return;
     zipDownloading = true;
     try {
-      if (targetTask?.status !== 'expired' && targetZipUrl) {
-        const safeUrl = resolveResultUrl(targetZipUrl);
-        const anchor = document.createElement('a');
-        anchor.href = safeUrl;
-        anchor.download = safeDownloadName(targetFileName, 'zip');
-        anchor.rel = 'noopener';
-        anchor.click();
+      const cachedBlob = await loadZip(targetTaskId, targetDataId).catch(() => undefined);
+      if (cachedBlob) {
+        if (selectedTaskId === targetTaskId && selectedDataId === targetDataId) {
+          hasCachedZip = true;
+        }
+        downloadBlob(cachedBlob, 'application/zip', safeDownloadName(targetFileName, 'zip'));
         return;
       }
-      const blob = await loadZip(targetTaskId, targetDataId).catch(() => undefined);
-      if (selectedTaskId !== targetTaskId || selectedDataId !== targetDataId) return;
-      if (!blob) {
-        pushToast(
-          targetTask?.status === 'expired'
-            ? '服务端已过期且本地无缓存，无法下载 ZIP'
-            : '当前文件暂无可下载的 ZIP 压缩包',
-          'error'
-        );
+
+      if (targetTask?.status === 'expired' || remoteExpired) {
+        pushToast('服务端结果已过期或已清理，且本地无缓存，无法下载 ZIP', 'error');
         return;
       }
-      downloadBlob(blob, 'application/zip', safeDownloadName(targetFileName, 'zip'));
+
+      if (!targetZipUrl) {
+        pushToast('当前文件暂无可下载的 ZIP 压缩包', 'error');
+        return;
+      }
+
+      const resolvedUrl = await headResultZip(targetZipUrl);
+      downloadUrl(resolvedUrl, safeDownloadName(targetFileName, 'zip'));
     } catch (caught) {
+      if (caught instanceof BatchExpiredError) {
+        markRemoteZipExpired(targetTaskId, targetDataId, targetZipUrl);
+        pushToast(caught.message, 'error');
+        return;
+      }
       pushToast(caught instanceof Error ? caught.message : 'ZIP 下载失败', 'error');
     } finally {
       zipDownloading = false;
@@ -1406,7 +1541,7 @@
                   class="copy"
                   disabled={zipDownloading || !canDownloadZip}
                   onclick={exportZip}
-                  title={selectedTask?.status === 'expired' && !hasCachedZip ? '服务端已过期且本地无缓存' : '下载 ZIP 原档'}
+                  title={!canDownloadZip && (selectedTask?.status === 'expired' || selectedFileState?.remoteZipExpired) ? '服务端已过期且本地无缓存' : '下载 ZIP 原档'}
                 >
                   <Archive size={15} />
                   下载 ZIP

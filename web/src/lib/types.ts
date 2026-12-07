@@ -29,6 +29,7 @@ export interface ExtractResultItem {
 
 export interface BatchFileStatus extends ExtractResultItem {
   localUploadError?: string;
+  remoteZipExpired?: boolean;
 }
 
 export interface SubmitOptions {

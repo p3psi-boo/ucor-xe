@@ -34,7 +34,7 @@ inline constexpr std::string_view kInvalidToken = "A0202";
 inline constexpr std::string_view kExpiredToken = "A0211";
 inline constexpr std::size_t kMaxBatchFiles = 50;
 inline constexpr std::uint64_t kMaxFileBytes = 200ULL * 1024 * 1024;
-inline constexpr auto kUploadLifetime = std::chrono::hours{24};
+inline constexpr auto kUploadLifetime = std::chrono::hours{1};
 inline constexpr std::uint32_t kWebhookRetries = 5;
 
 enum class ErrorCode : std::int32_t {

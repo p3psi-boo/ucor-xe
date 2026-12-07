@@ -204,6 +204,13 @@ export function downloadBlob(content: BlobPart, type: string, filename: string):
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+export function downloadUrl(url: string, filename: string): void {
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+}
+
 export async function copyTextCompat(value: string): Promise<boolean> {
   if (window.isSecureContext && navigator.clipboard?.writeText) {
     try {

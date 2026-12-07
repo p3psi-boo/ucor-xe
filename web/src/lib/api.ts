@@ -38,6 +38,33 @@ export class ApiBusinessError extends Error {
   }
 }
 
+export class UploadError extends Error {
+  status?: number;
+  code?: number;
+  traceId?: string;
+  retryable: boolean;
+  inProgress: boolean;
+
+  constructor(
+    message: string,
+    options: {
+      status?: number;
+      code?: number;
+      traceId?: string;
+      retryable: boolean;
+      inProgress?: boolean;
+    }
+  ) {
+    super(message);
+    this.name = 'UploadError';
+    this.status = options.status;
+    this.code = options.code;
+    this.traceId = options.traceId;
+    this.retryable = options.retryable;
+    this.inProgress = Boolean(options.inProgress);
+  }
+}
+
 interface V4Envelope<T> {
   code: number;
   msg?: string;
@@ -178,47 +205,94 @@ export async function requestBatchUploadUrls(
   };
 }
 
+const NON_RETRYABLE_UPLOAD_STATUSES = new Set([401, 403, 404, 405, 413, 415, 422, 507]);
+
+function isRetryableUploadStatus(status: number, code?: number): boolean {
+  if (NON_RETRYABLE_UPLOAD_STATUSES.has(status)) return false;
+  if (status === 400) return code === -60003;
+  return true;
+}
+
+function defaultUploadErrorMessage(status: number): string {
+  if (status === 413) return '文件大小超出服务端限制';
+  if (status === 403) return '上传链接已过期';
+  if (status === 409) return '当前文件正在上传中，请勿并发重复上传';
+  if (status === 507) return '服务端磁盘空间不足，无法接收上传文件';
+  return `文件上传失败（HTTP ${status}）`;
+}
+
+async function parseUploadErrorBody(
+  response: Response
+): Promise<{ message: string; code?: number; traceId?: string }> {
+  let rawText = '';
+  try {
+    rawText = (await response.text()).trim();
+  } catch {
+    return { message: '' };
+  }
+  if (!rawText) {
+    return { message: '' };
+  }
+  const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
+  if (contentType.includes('text/html') || rawText.startsWith('<')) {
+    return { message: '' };
+  }
+  try {
+    const parsed = JSON.parse(rawText) as {
+      code?: unknown;
+      msg?: unknown;
+      message?: unknown;
+      error?: unknown;
+      trace_id?: unknown;
+    };
+    const code = typeof parsed.code === 'number' ? parsed.code : undefined;
+    const traceId =
+      typeof parsed.trace_id === 'string' && parsed.trace_id.trim()
+        ? parsed.trace_id.trim()
+        : undefined;
+    let message = '';
+    if (typeof parsed.msg === 'string' && parsed.msg.trim()) {
+      message = parsed.msg.trim();
+    } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
+      message = parsed.message.trim();
+    } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
+      message = parsed.error.trim();
+    }
+    return { message, code, traceId };
+  } catch {
+    return { message: rawText.length > 200 ? `${rawText.slice(0, 200)}...` : rawText };
+  }
+}
+
 export async function uploadFileToUrl(fileUrl: string, file: File): Promise<void> {
   const targetUrl = resolveUploadUrl(fileUrl);
-  const response = await fetch(targetUrl, {
-    method: 'PUT',
-    redirect: 'error',
-    body: file
-  });
+  let response: Response;
+  try {
+    response = await fetch(targetUrl, {
+      method: 'PUT',
+      redirect: 'error',
+      body: file
+    });
+  } catch (caught) {
+    const reason = caught instanceof Error && caught.message ? caught.message : '网络连接中断';
+    throw new UploadError(`文件上传网络异常：${reason}`, { retryable: true });
+  }
   if (!response.ok) {
-    if (response.status === 413) {
-      throw new Error('文件大小超出服务端限制');
+    const parsed = await parseUploadErrorBody(response);
+    const baseMessage = parsed.message || defaultUploadErrorMessage(response.status);
+    const metaParts: string[] = [];
+    if (parsed.code !== undefined) metaParts.push(`code: ${parsed.code}`);
+    if (parsed.traceId && !baseMessage.includes(parsed.traceId)) {
+      metaParts.push(`trace_id: ${parsed.traceId}`);
     }
-    if (response.status === 403) {
-      throw new Error('上传链接已过期');
-    }
-    if (response.status === 409) {
-      throw new Error('当前文件正在上传中，请勿并发重复上传');
-    }
-    if (response.status === 507) {
-      let detail = '';
-      try {
-        const text = (await response.text()).trim();
-        if (text) {
-          try {
-            const parsed = JSON.parse(text) as { msg?: unknown; message?: unknown; error?: unknown };
-            if (typeof parsed.msg === 'string' && parsed.msg.trim()) {
-              detail = parsed.msg.trim();
-            } else if (typeof parsed.message === 'string' && parsed.message.trim()) {
-              detail = parsed.message.trim();
-            } else if (typeof parsed.error === 'string' && parsed.error.trim()) {
-              detail = parsed.error.trim();
-            }
-          } catch {
-            detail = text;
-          }
-        }
-      } catch {
-        detail = '';
-      }
-      throw new Error(detail || '服务端磁盘空间不足，无法接收上传文件');
-    }
-    throw new Error(`文件上传失败（HTTP ${response.status}）`);
+    const fullMessage = metaParts.length ? `${baseMessage}（${metaParts.join('，')}）` : baseMessage;
+    throw new UploadError(fullMessage, {
+      status: response.status,
+      code: parsed.code,
+      traceId: parsed.traceId,
+      retryable: isRetryableUploadStatus(response.status, parsed.code),
+      inProgress: response.status === 409
+    });
   }
 }
 
@@ -230,23 +304,39 @@ export async function getBatchExtractResults(batchId: string): Promise<ExtractRe
   return data.extract_result ?? [];
 }
 
+export async function headResultZip(fullZipUrl: string): Promise<string> {
+  const targetUrl = resolveResultUrl(fullZipUrl);
+  const response = await fetch(targetUrl, { method: 'HEAD', redirect: 'error' });
+  if (!response.ok) {
+    if (response.status === 404) {
+      throw new BatchExpiredError('服务端结果已过期或已清理，无法下载远端压缩包');
+    }
+    throw new Error(`结果压缩包检查失败（HTTP ${response.status}）`);
+  }
+  return targetUrl;
+}
+
 export async function downloadResultZip(fullZipUrl: string): Promise<Blob> {
+  const maxBytes = MAX_PREVIEW_ZIP_BYTES;
   const targetUrl = resolveResultUrl(fullZipUrl);
   const response = await fetch(targetUrl, { redirect: 'error' });
   if (!response.ok) {
+    if (response.status === 404) {
+      throw new BatchExpiredError('服务端结果已过期或已清理，无法下载远端压缩包');
+    }
     throw new Error(`结果压缩包下载失败（HTTP ${response.status}）`);
   }
   const contentLengthHeader = response.headers.get('content-length');
   if (contentLengthHeader) {
     const contentLength = Number(contentLengthHeader);
-    if (Number.isFinite(contentLength) && contentLength > MAX_PREVIEW_ZIP_BYTES) {
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
       await response.body?.cancel().catch(() => undefined);
       throw new PreviewTooLargeError();
     }
   }
   if (!response.body) {
     const blob = await response.blob();
-    if (blob.size > MAX_PREVIEW_ZIP_BYTES) {
+    if (blob.size > maxBytes) {
       throw new PreviewTooLargeError();
     }
     return blob;
@@ -259,7 +349,7 @@ export async function downloadResultZip(fullZipUrl: string): Promise<Blob> {
       const { done, value } = await reader.read();
       if (done) break;
       receivedBytes += value.byteLength;
-      if (receivedBytes > MAX_PREVIEW_ZIP_BYTES) {
+      if (receivedBytes > maxBytes) {
         await reader.cancel().catch(() => undefined);
         throw new PreviewTooLargeError();
       }
